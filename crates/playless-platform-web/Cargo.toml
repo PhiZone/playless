@@ -1,0 +1,53 @@
+[package]
+name = "playless-platform-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "WASM + WebGPU browser platform backend for playless (no WebGL2 fallback)."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# WebGPU-only on wasm32: intentionally excludes `webgl`.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+playless-core.workspace = true
+playless-audio.workspace = true
+playless-draw.workspace = true
+playless-input.workspace = true
+playless-assets.workspace = true
+playless-gameplay.workspace = true
+playless-mode-api.workspace = true
+playless-runtime.workspace = true
+playless-ui.workspace = true
+playless-mode-phigros = { workspace = true, features = ["rpe-compat"] }
+playless-render.workspace = true
+playless-build-info.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+console_error_panic_hook.workspace = true
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "webgpu", "wgsl"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
+workspace = true
+features = [
+    "Window",
+    "Document",
+    "HtmlCanvasElement",
+    "HtmlMediaElement",
+    "HtmlVideoElement",
+    "AudioContext",
+    "AudioBuffer",
+    "AudioBufferSourceNode",
+    "AudioScheduledSourceNode",
+    "AudioNode",
+    "AudioDestinationNode",
+    "MediaElementAudioSourceNode",
+    "GainNode",
+    "AudioParam",
+    "BaseAudioContext",
+]

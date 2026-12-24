@@ -1,0 +1,43 @@
+[package]
+name = "playless"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Unified facade crate for the playless modular rhythm game runtime, PZC/1 chart format, and game modes."
+
+[features]
+default = ["pzc", "runtime"]
+assets = ["dep:playless-assets"]
+audio = ["dep:playless-audio"]
+input = ["dep:playless-input"]
+gameplay = ["dep:playless-gameplay"]
+pzc = ["dep:playless-pzc", "assets"]
+runtime = ["dep:playless-runtime", "audio", "input", "gameplay"]
+render = ["dep:playless-render", "assets"]
+headless = ["dep:playless-platform-headless", "render"]
+ui = ["dep:playless-ui", "runtime"]
+video = ["dep:playless-video"]
+desktop-libav = ["video", "playless-video/desktop-libav"]
+phigros = ["dep:playless-mode-phigros", "pzc", "gameplay"]
+rpe-compat = ["phigros", "playless-mode-phigros/rpe-compat"]
+full = ["pzc", "runtime", "render", "headless", "ui", "video", "phigros", "rpe-compat"]
+
+[dependencies]
+playless-core.workspace = true
+playless-draw.workspace = true
+playless-mode-api.workspace = true
+playless-package.workspace = true
+
+playless-assets = { workspace = true, optional = true }
+playless-audio = { workspace = true, optional = true }
+playless-input = { workspace = true, optional = true }
+playless-gameplay = { workspace = true, optional = true }
+playless-pzc = { workspace = true, optional = true }
+playless-runtime = { workspace = true, optional = true }
+playless-render = { workspace = true, optional = true }
+playless-platform-headless = { workspace = true, optional = true }
+playless-ui = { workspace = true, optional = true }
+playless-video = { workspace = true, optional = true }
+playless-mode-phigros = { workspace = true, optional = true }

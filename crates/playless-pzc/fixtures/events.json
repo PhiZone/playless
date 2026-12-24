@@ -1,0 +1,52 @@
+{
+  "format": "pzc/1",
+  "mode": "phigros/1",
+  "music": "song",
+  "assets": {
+    "song": { "kind": "audio", "path": "pulse.wav" },
+    "grayFx": {
+      "kind": "shader", "path": "grayscale.wgsl",
+      "inputs": {
+        "factor": { "type": "number", "slot": 0, "default": 1 }
+      }
+    },
+    "flashFx": {
+      "kind": "shader", "path": "flash.wgsl",
+      "inputs": {
+        "tint": { "type": "color", "slot": 4, "default": "#FF0000FF" },
+        "amount": { "type": "number", "slot": 0, "default": 0 }
+      }
+    }
+  },
+  "timing": { "tempo": 120 },
+  "events": [{ "id": "preview", "at": { "beat": 2 }, "name": "flash" }],
+  "shapes": { "bar": { "kind": "rect", "size": [1200, 12] } },
+  "nodes": [
+    { "id": "line", "kind": "shape", "geometry": { "shape": "bar" },
+      "fill": "#00FFFFFF", "zIndex": 1 },
+    { "id": "a", "kind": "note", "type": "tap", "at": { "beat": 4 }, "zIndex": 2 },
+    { "id": "accent", "kind": "adjustment", "range": [1, 2],
+      "effects": [
+        { "shader": "grayFx", "start": { "beat": 1 }, "end": { "beat": 3 },
+          "params": { "factor": { "type": "number", "value": { "over": "beat", "keys": [
+            { "at": 1, "value": 0 }, { "at": 2, "value": 1 }, { "at": 3, "value": 0 }
+          ] } } } },
+        { "shader": "flashFx", "fallback": "bypass",
+          "enabled": { "expr": "signal.flash.seen && signal.flash.age < 0.25" },
+          "params": { "amount": { "type": "number", "value": {
+            "expr": "clamp(1 - 4 * signal.flash.age, 0, 1)"
+          } } } }
+      ] }
+  ],
+  "rules": {
+    "state": { "bonus": 0 },
+    "hooks": [
+      { "id": "reward", "on": "judged", "note": "a", "once": "run",
+        "when": { "expr": "event.grade == Perfect" },
+        "do": [{ "op": "add", "target": "bonus", "value": 5000 }] },
+      { "id": "pulse", "on": "scoreCrossedUp", "threshold": 1005000,
+        "do": [{ "op": "emit", "name": "flash" }] }
+    ],
+    "score": { "expr": "baseScore + state.bonus" }
+  }
+}

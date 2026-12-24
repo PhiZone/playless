@@ -1,0 +1,19 @@
+[package]
+name = "playless-platform-headless"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Offscreen wgpu rendering backend for deterministic RGBA readback, PNG export, and headless video pipelines."
+
+[dependencies]
+playless-assets.workspace = true
+playless-render.workspace = true
+pollster.workspace = true
+
+[dev-dependencies]
+playless-core.workspace = true
+playless-mode-phigros = { workspace = true, features = ["rpe-compat"] }
+playless-draw.workspace = true
+playless-mode-api.workspace = true

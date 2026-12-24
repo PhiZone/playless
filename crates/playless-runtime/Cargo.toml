@@ -1,0 +1,17 @@
+[package]
+name = "playless-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "GPU-agnostic rhythm session orchestrator tying together ClockProvider, InputPipeline, AudioCommand, and GameMode."
+
+[dependencies]
+playless-core.workspace = true
+playless-draw.workspace = true
+playless-input.workspace = true
+playless-audio.workspace = true
+playless-gameplay.workspace = true
+playless-mode-api.workspace = true
+rtrb.workspace = true

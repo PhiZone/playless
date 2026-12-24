@@ -1,0 +1,20 @@
+[package]
+name = "playless-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Optional shared pause, countdown and results presentation."
+
+[dependencies]
+playless-draw.workspace = true
+playless-core.workspace = true
+playless-mode-api.workspace = true
+playless-runtime.workspace = true
+
+[dev-dependencies]
+playless-mode-phigros = { workspace = true, features = ["rpe-compat"] }
+playless-input.workspace = true
+playless-gameplay.workspace = true
+

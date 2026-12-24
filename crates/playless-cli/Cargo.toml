@@ -1,0 +1,35 @@
+[package]
+name = "playless-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "playless CLI for PZC/1 chart validation, packaging, RPE migration, headless rendering, video export, and desktop playback."
+
+[features]
+default = []
+desktop-libav = ["playless-video/desktop-libav"]
+
+[dependencies]
+playless-core.workspace = true
+playless-input.workspace = true
+playless-audio.workspace = true
+playless-assets.workspace = true
+playless-package.workspace = true
+playless-video.workspace = true
+playless-draw.workspace = true
+playless-gameplay.workspace = true
+playless-mode-api.workspace = true
+playless-runtime.workspace = true
+playless-ui.workspace = true
+playless-build-info.workspace = true
+playless-mode-phigros = { workspace = true, features = ["rpe-compat"] }
+playless-render.workspace = true
+playless-platform-headless.workspace = true
+image.workspace = true
+pollster.workspace = true
+rtrb.workspace = true
+winit.workspace = true
+serde_json.workspace = true
+zip.workspace = true

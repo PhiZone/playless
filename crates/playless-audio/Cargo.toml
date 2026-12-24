@@ -1,0 +1,16 @@
+[package]
+name = "playless-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Two-tier audio engine: symphonia decoding, lock-free RT mixer + hitsound voice pool, and ClockAnchor publishing."
+
+[dependencies]
+playless-core.workspace = true
+rtrb.workspace = true
+symphonia.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+cpal.workspace = true

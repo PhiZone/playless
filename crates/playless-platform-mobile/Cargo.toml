@@ -1,0 +1,36 @@
+[package]
+name = "playless-platform-mobile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Mobile runtime bridge (C-ABI for iOS Metal/CoreAudio and JNI for Android Vulkan/AAudio)"
+
+[lib]
+name = "playless_platform_mobile"
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+playless-core.workspace = true
+playless-build-info.workspace = true
+playless-draw.workspace = true
+playless-input.workspace = true
+playless-audio.workspace = true
+playless-assets.workspace = true
+playless-gameplay.workspace = true
+playless-mode-api.workspace = true
+playless-runtime.workspace = true
+playless-ui.workspace = true
+playless-render.workspace = true
+playless-mode-phigros = { workspace = true, features = ["rpe-compat"] }
+
+pollster.workspace = true
+raw-window-handle = "0.6"
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22"
+ndk = { version = "0.9", default-features = false }
+ndk-context = "0.1"

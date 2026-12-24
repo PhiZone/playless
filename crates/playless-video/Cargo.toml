@@ -1,0 +1,16 @@
+[package]
+name = "playless-video"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Cross-platform video frame source abstractions, seek controller, FFmpeg CLI headless decoder, and optional dynamically-loaded LGPL libav* desktop backend."
+
+[features]
+default = []
+# Desktop A2: dynamically loads LGPL-2.1+ libav* shared libraries at runtime (never static-linked).
+desktop-libav = ["dep:libloading"]
+
+[dependencies]
+libloading = { version = "0.9", optional = true }

@@ -1,0 +1,73 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/playless-core",
+    "crates/playless-build-info",
+    "crates/playless-draw",
+    "crates/playless-input",
+    "crates/playless-audio",
+    "crates/playless-assets",
+    "crates/playless-package",
+    "crates/playless-pzc",
+    "crates/playless-video",
+    "crates/playless-gameplay",
+    "crates/playless-mode-api",
+    "crates/playless-runtime",
+    "crates/playless-ui",
+    "crates/playless-render",
+    "crates/playless-platform-headless",
+    "crates/playless-platform-mobile",
+    "crates/playless-platform-web",
+    "crates/modes/playless-mode-phigros",
+    "crates/playless",
+    "crates/playless-cli",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+rust-version = "1.100"
+repository = "https://github.com/PhiZone/playless"
+
+[workspace.dependencies]
+playless-core = { version = "0.1.0", path = "crates/playless-core" }
+playless-build-info = { path = "crates/playless-build-info" }
+playless-draw = { version = "0.1.0", path = "crates/playless-draw" }
+playless-input = { version = "0.1.0", path = "crates/playless-input" }
+playless-audio = { version = "0.1.0", path = "crates/playless-audio" }
+playless-assets = { version = "0.1.0", path = "crates/playless-assets" }
+playless-package = { version = "0.1.0", path = "crates/playless-package" }
+playless-pzc = { version = "0.1.0", path = "crates/playless-pzc" }
+playless-video = { version = "0.1.0", path = "crates/playless-video" }
+playless-gameplay = { version = "0.1.0", path = "crates/playless-gameplay" }
+playless-mode-api = { version = "0.1.0", path = "crates/playless-mode-api" }
+playless-ui = { version = "0.1.0", path = "crates/playless-ui" }
+playless-runtime = { version = "0.1.0", path = "crates/playless-runtime" }
+playless-render = { version = "0.1.0", path = "crates/playless-render" }
+playless-platform-headless = { version = "0.1.0", path = "crates/playless-platform-headless" }
+playless-mode-phigros = { version = "0.1.0", path = "crates/modes/playless-mode-phigros" }
+
+ab_glyph = "0.2.33"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+serde_yml = "0.0.13"
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+blake3 = { version = "1.8", default-features = false, features = ["std", "pure"] }
+bytemuck = { version = "1.22", features = ["derive"] }
+cpal = "0.18.2"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+naga = { version = "31.0.1", features = ["wgsl-in", "glsl-in", "wgsl-out"] }
+pollster = "1.0"
+rtrb = "0.4.1"
+symphonia = { version = "0.6.1", default-features = false, features = ["ogg", "vorbis", "mp3", "flac", "wav", "pcm", "aac", "isomp4", "aiff", "adpcm", "alac"] }
+winit = "0.30"
+
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = "0.3"
+js-sys = "0.3"
+console_error_panic_hook = "0.1"

@@ -1,0 +1,29 @@
+[package]
+name = "playless-mode-phigros"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Phigros GameMode with native PhiZone charts and RPE compatibility."
+
+[features]
+rpe-compat = []
+
+[dependencies]
+playless-assets.workspace = true
+playless-core.workspace = true
+playless-draw.workspace = true
+playless-gameplay.workspace = true
+playless-input.workspace = true
+playless-mode-api.workspace = true
+playless-package.workspace = true
+playless-pzc.workspace = true
+blake3.workspace = true
+zip.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yml.workspace = true
+
+[dev-dependencies]
+image.workspace = true

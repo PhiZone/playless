@@ -1,0 +1,14 @@
+[package]
+name = "playless-mode-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Layer 2 <-> Layer 3 contract: GameMode trait, POD FramePacket, AudioTrigger, and EditorInspectable hooks."
+
+[dependencies]
+serde.workspace = true
+playless-core.workspace = true
+playless-draw.workspace = true
+playless-input.workspace = true

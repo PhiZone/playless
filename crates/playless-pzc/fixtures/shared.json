@@ -1,0 +1,131 @@
+{
+  "format": "pzc/1",
+  "mode": "phigros/1",
+  "meta": { "title": "同一个孔", "authors": ["示例"] },
+  "stage": {
+    "design": [1920, 1080], "aspects": [[4, 3], [16, 9], [21, 9]]
+  },
+  "music": "song",
+  "assets": {
+    "song": { "kind": "audio", "path": "song.ogg" },
+    "tapFx": { "kind": "audio", "path": "accent.wav" },
+    "film": { "kind": "video", "path": "light.mp4" },
+    "paper": { "kind": "image", "path": "paper.png" },
+    "tiles": { "kind": "image", "path": "pulse.png" },
+    "regular": { "kind": "font", "path": "regular.otf" },
+    "heavy": { "kind": "font", "path": "heavy.otf" },
+    "displaceFx": {
+      "kind": "shader", "path": "displace.wgsl",
+      "inputs": {
+        "amount": { "type": "number", "slot": 0, "default": 0 },
+        "hz": { "type": "number", "slot": 1, "default": 24 },
+        "seed": { "type": "int", "slot": 2, "default": 0 }
+      }
+    }
+  },
+  "timing": {
+    "tempo": [
+      { "beat": 0, "bpm": 120 },
+      { "beat": 8, "bpm": 120, "toNext": { "curve": "linear", "over": "beat" } },
+      { "beat": 12, "bpm": 180 }
+    ],
+    "meter": [{ "beat": 0, "signature": [4, 4] }],
+    "grids": { "fast": { "at": 8, "until": 12, "ratio": [16, 1] } }
+  },
+  "vars": {
+    "stretch": {
+      "type": "number", "value": { "over": "beat", "keys": [
+        { "at": 4, "value": 1 }, { "at": 6, "value": 1.25 }, { "at": 8, "value": 1 }
+      ] }
+    },
+    "frame": { "type": "region", "value": { "shape": "ring", "space": "pivot" } }
+  },
+  "scrolls": {
+    "flow": { "unit": "duPerSecond", "speed": { "over": "second", "keys": [
+      { "at": 0, "value": 400 }, { "at": 4, "value": 800 }
+    ] } }
+  },
+  "shapes": {
+    "box": { "kind": "rect", "size": [560, 260] },
+    "hole": { "kind": "circle", "radius": 80 },
+    "ring": { "kind": "subtract", "inputs": ["box", "hole"] },
+    "bar": { "kind": "rect", "size": [1000, 5] },
+    "cut": { "kind": "strip", "axis": "x", "halfWidth": 500 },
+    "smallRing": { "kind": "use", "source": "ring", "transform": { "scale": [0.2, 0.2] } }
+  },
+  "nodes": [
+    { "id": "rail", "kind": "group", "transform": { "position": [0, 120] } },
+    { "id": "lineInk", "kind": "shape", "parent": "rail", "geometry": { "shape": "bar" },
+      "transform": { "scale": { "expr": "vec2(vars.stretch, 1)" } }, "zIndex": 2 },
+    { "id": "pivot", "kind": "group", "parent": "rail", "transform": {
+      "rotation": { "over": "beat", "keys": [{ "at": 4, "value": -20 }, { "at": 8, "value": 20 }] }
+    } },
+    { "id": "back", "kind": "image", "source": "paper", "size": [1920, 1080],
+      "fit": "cover", "opacity": 0.3, "zIndex": -2 },
+    { "id": "light", "kind": "video", "source": "film", "size": [960, 540], "zIndex": -1,
+      "transform": { "position": { "expr": "node.rail.worldPivot" },
+                     "rotation": { "expr": "node.pivot.worldRotation * 0.5" } },
+      "masks": [{ "kind": "clip", "region": { "expr": "vars.frame" } }] },
+    { "id": "warning", "kind": "shape", "geometry": { "expr": "vars.frame" },
+      "start": { "beat": 3 }, "end": { "beat": 9 }, "zIndex": 4,
+      "fill": "#F331453D", "stroke": { "width": 5, "color": "#F33145FF" },
+      "effects": [{ "shader": "displaceFx", "params": {
+        "amount": { "type": "number", "value": 9 }, "hz": { "type": "number", "value": 24 },
+        "seed": { "type": "int", "value": 17 }
+      } }] },
+    { "id": "badge", "kind": "shape", "transform": { "position": [0, -350] },
+      "geometry": { "shape": "smallRing" }, "fill": "#F33145FF" },
+    { "id": "a", "kind": "note", "parent": "rail", "tags": ["side"], "type": "tap",
+      "at": { "beat": 6 }, "scroll": "flow", "zIndex": 5,
+      "transform": { "position": [-360, 0], "rotation": { "over": "deltaBeat", "keys": [
+        { "at": 0, "value": 0 }, { "at": 2, "value": 90 }
+      ] } },
+      "masks": [{ "kind": "clip", "region": { "shape": "cut", "space": "lineInk" } }],
+      "hit": { "transform": { "scale": [1.5, 1] } },
+      "feedback": { "sound": { "expr": "asset.tapFx" }, "zIndex": 7 } },
+    { "id": "b", "kind": "note", "parent": "rail", "type": "hold", "at": { "beat": 6 },
+      "until": { "beat": 8 }, "scroll": "flow", "zIndex": 5,
+      "hit": { "region": { "shape": "hole", "space": "pivot" },
+               "phases": { "sustain": { "shape": "hole", "space": "hit" } } } },
+    { "id": "spark", "kind": "sprite", "parent": "a", "source": "tiles", "size": [64, 64],
+      "transform": { "position": [0, -52] }, "end": { "beat": 6 },
+      "sheet": { "frames": [
+        { "rect": [0, 0, 64, 64], "durationNs": 100000000 },
+        { "rect": [64, 0, 64, 64], "durationNs": 150000000 }
+      ] },
+      "playback": { "speed": 2, "loop": true,
+        "progress": { "expr": "if(beat > 4 && beat <= 6, (beat - 4) / 2, autoProgress)" } } },
+    { "id": "label", "kind": "text", "content": "穿过圆孔", "transform": { "position": [0, 340] },
+      "style": { "font": { "expr": "if(state.lit, asset.heavy, asset.regular)" }, "size": 48 },
+      "opacity": { "expr": "if(contains(vars.frame, node.b.worldPivot), 0.35, 1)" } },
+    { "id": "score", "kind": "hud", "slot": "score", "zIndex": 9,
+      "transform": { "rotation": { "expr": "-node.pivot.worldRotation" } } }
+  ],
+  "animators": [
+    { "id": "stretchSide", "target": { "kind": "note", "tag": "side" }, "sample": "member",
+      "ops": [
+        { "channel": "look.offset", "op": "add", "value": {
+          "type": "vec2", "value": { "expr": "vec2(base.transform.position.x * (node.lineInk.transform.scale.x - 1), 0)" }
+        } },
+        { "channel": "transform.scale", "op": "multiply", "value": {
+          "type": "vec2", "value": { "expr": "node.lineInk.transform.scale" }
+        } }
+      ] },
+    { "id": "wave", "target": { "kind": "note" }, "sample": "pathPoint", "groupBy": "hitBeat",
+      "selectors": [{ "op": "replace", "weight": { "expr": "smoothstep(0, 0.5, deltaBeat)" } }],
+      "ops": [{ "channel": "look.offset", "op": "add", "value": { "type": "vec2",
+        "value": { "expr": "vec2(60 * sinTurns(beat / 4 + distance / 720 + index / 8), 0)" } } }]
+    }
+  ],
+  "rules": {
+    "gates": [{ "id": "lock", "region": { "expr": "vars.frame" },
+      "start": { "beat": 4 }, "end": { "beat": 8 },
+      "deny": ["press", "drag", "flick", "sustain"], "release": "onLift" }],
+    "state": { "bonus": 0, "lit": false },
+    "hooks": [{ "id": "reward", "on": "judged", "note": "a",
+      "when": { "expr": "event.grade == Perfect" }, "once": "run",
+      "do": [{ "op": "add", "target": "bonus", "value": 5000 },
+             { "op": "set", "target": "lit", "value": true }] }],
+    "score": { "expr": "baseScore + state.bonus" }
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "format": "pzc/1",
+  "mode": "phigros/1",
+  "music": "song",
+  "assets": { "song": { "kind": "audio", "path": "pulse.wav" } },
+  "timing": { "tempo": 120 },
+  "shapes": { "disc": { "kind": "circle", "radius": 108 } },
+  "nodes": [
+    {
+      "id": "rail", "kind": "group",
+      "transform": { "position": {
+        "x": { "over": "second", "keys": [
+          { "at": 1, "value": -432 },
+          { "at": 1.008, "value": 432 }
+        ] },
+        "y": 0
+      } }
+    },
+    {
+      "id": "guide", "kind": "shape", "parent": "rail",
+      "geometry": { "shape": "disc" }, "fill": "#56CFE137"
+    },
+    {
+      "id": "cross", "kind": "note", "parent": "rail", "type": "drag",
+      "at": { "beat": 2 }, "hit": { "phases": { "drag": { "shape": "disc" } } }
+    }
+  ]
+}

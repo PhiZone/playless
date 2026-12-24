@@ -1,0 +1,74 @@
+{
+  "format": "pzc/1",
+  "mode": "phigros/1",
+  "music": "song",
+  "assets": {
+    "song": { "kind": "audio", "path": "song.ogg" }
+  },
+  "timing": { "tempo": 120 },
+  "stage": {
+    "design": [1920, 1080],
+    "minAspect": [4, 3],
+    "maxAspect": { "over": "beat", "keys": [
+      { "at": 0, "value": [21, 9] },
+      { "at": 4, "value": [4, 3] },
+      { "at": 8, "value": [21, 9] }
+    ] }
+  },
+  "vars": {
+    "strength": { "type": "number", "value": { "over": "beat", "keys": [
+      { "at": 0, "value": 0 }, { "at": 2, "value": 1 }, { "at": 4, "value": 0 }
+    ] } }
+  },
+  "shapes": {
+    "bar": { "kind": "rect", "size": [980, 6] },
+    "arc": { "kind": "path", "start": [-420, 0], "closed": false,
+      "segments": [{ "controls": [[-180, -240], [180, -240]], "to": [420, 0] }] },
+    "guide": { "kind": "strokePath", "path": "arc", "radius": 1.5 }
+  },
+  "nodes": [
+    {
+      "id": "rail", "kind": "group",
+      "transform": {
+        "position": {
+          "base": {
+            "x": { "over": "beat", "keys": [
+              { "at": 0, "value": -120 },
+              { "at": 4, "value": 120 },
+              { "at": [4, 1, 2], "incoming": 150, "value": 0 }
+            ] },
+            "y": { "over": "second", "keys": [
+              { "at": 0, "value": 80, "ease": [0.42, 0, 0.58, 1] },
+              { "at": 2, "value": 160 }
+            ] }
+          },
+          "layers": [
+            { "id": "accent", "axis": "x", "op": "add", "weight": { "expr": "vars.strength" },
+              "value": { "over": "beat", "keys": [
+                { "at": [1, 1, 2], "value": 0 }, { "at": 2, "value": 40 },
+                { "at": [2, 1, 2], "value": 0 }
+              ] } },
+            { "id": "echo", "axis": "y", "op": "add",
+              "value": { "expr": "layer.accent.result.x * 0.25" } },
+            { "id": "limit", "axis": "x", "op": "replace",
+              "value": { "expr": "clamp(prev, -140, 140)" } }
+          ]
+        }
+      }
+    },
+    { "id": "ink", "kind": "shape", "geometry": { "shape": "bar" }, "parent": "rail" },
+    { "id": "a", "kind": "note", "parent": "rail", "type": "tap", "at": { "beat": [2, 1, 2] } },
+    { "id": "header", "kind": "group", "transform": { "position": [0, -80] } },
+    { "id": "curve", "kind": "shape", "parent": "header",
+      "geometry": { "shape": "guide" }, "fill": "#99CCFF88" },
+    {
+      "id": "caption", "kind": "text", "parent": "header", "content": "沿同一条曲线排版",
+      "style": { "size": 44, "align": "center" },
+      "path": {
+        "shape": "arc", "orient": "tangent", "baseline": -8,
+        "startOffset": { "over": "beat", "keys": [{ "at": 0, "value": 0 }, { "at": 8, "value": 160 }] },
+        "overflow": "clip"
+      }
+    }
+  ]
+}

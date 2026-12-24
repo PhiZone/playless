@@ -1,0 +1,11 @@
+[package]
+name = "playless-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Zero-I/O rhythm domain core: MusicTime, Beat, TempoMap, MusicalTimeline, ClockProvider, EventScheduler."
+
+[dependencies]
+# Intentionally zero dependencies! playless-core must stay pure and embeddable anywhere.

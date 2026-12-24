@@ -1,0 +1,124 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-test:
+    name: Rust Workspace Test & Package Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Linux audio/window dev headers
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace --exclude playless-platform-headless
+
+      - name: Check playless-platform-headless compiles
+        run: cargo test -p playless-platform-headless --no-run
+
+      - name: Test playless-mode-phigros without default features
+        run: cargo test -p playless-mode-phigros --no-default-features --lib
+
+      - name: Check playless facade feature matrix
+        run: |
+          cargo check -p playless --no-default-features --features phigros,runtime
+          cargo check -p playless --features full
+
+      - name: Verify PZC doc & schema generator
+        run: cargo xtask gen-pzc-docs --out target/pzc-docs-ci
+
+      - name: Verify crates.io package lists
+        run: |
+          for crate in \
+            playless-core playless-draw playless-input playless-audio playless-assets \
+            playless-package playless-pzc playless-video playless-gameplay \
+            playless-mode-api playless-runtime playless-ui playless-render \
+            playless-platform-headless playless-mode-phigros playless; do
+            echo "Checking package list for $crate..."
+            cargo package -p "$crate" --list --allow-dirty > /dev/null
+          done
+
+  wasm-check:
+    name: WebGPU WASM Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain (wasm32)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm32
+
+      - name: Check WebGPU bindings & PZC crate on wasm32
+        run: cargo check --target wasm32-unknown-unknown -p playless-platform-web -p playless-pzc
+
+  mobile-android-check:
+    name: Android Cross-Compile Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+
+      - name: Check playless-platform-mobile for Android arm64
+        run: |
+          NDK_BIN="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="${NDK_BIN}/aarch64-linux-android26-clang"
+          export CXX_aarch64_linux_android="${NDK_BIN}/aarch64-linux-android26-clang++"
+          export AR_aarch64_linux_android="${NDK_BIN}/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${NDK_BIN}/aarch64-linux-android26-clang"
+          cargo check --target aarch64-linux-android -p playless-platform-mobile
+
+  mobile-ios-check:
+    name: iOS Cross-Compile Check
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain (aarch64-apple-ios)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ios
+
+      - name: Check playless-platform-mobile for iOS arm64
+        run: cargo check --target aarch64-apple-ios -p playless-platform-mobile

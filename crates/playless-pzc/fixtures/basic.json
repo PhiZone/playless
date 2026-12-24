@@ -1,0 +1,24 @@
+{
+  "format": "pzc/1",
+  "mode": "phigros/1",
+  "music": "song",
+  "assets": {
+    "song": { "kind": "audio", "path": "song.ogg" }
+  },
+  "timing": { "tempo": 150 },
+  "shapes": {
+    "bar": { "kind": "rect", "size": [1600, 5] }
+  },
+  "nodes": [
+    { "id": "rail", "kind": "group", "transform": { "position": [0, 160] } },
+    { "id": "ink", "kind": "shape", "parent": "rail", "geometry": { "shape": "bar" } },
+    {
+      "id": "a", "kind": "note", "parent": "rail", "type": "tap",
+      "at": { "beat": 4 }, "transform": { "position": [-180, 0] }
+    },
+    {
+      "id": "b", "kind": "note", "parent": "rail", "type": "hold",
+      "at": { "beat": 4 }, "until": { "beat": 6 }, "transform": { "position": [180, 0] }
+    }
+  ]
+}

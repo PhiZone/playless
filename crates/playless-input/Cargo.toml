@@ -1,0 +1,13 @@
+[package]
+name = "playless-input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Hardware-timestamped input events, lock-free SPSC capture queue, and music-time calibration pipeline."
+
+[dependencies]
+serde.workspace = true
+playless-core.workspace = true
+rtrb.workspace = true

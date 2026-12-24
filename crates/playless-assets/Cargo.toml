@@ -1,0 +1,14 @@
+[package]
+name = "playless-assets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Archive loading, multi-format texture loading, dynamic TrueType/OpenType font atlases, and naga PlaylessShaderABI validation/GLSL transpilation."
+
+[dependencies]
+ab_glyph.workspace = true
+image.workspace = true
+naga.workspace = true
+zip.workspace = true
