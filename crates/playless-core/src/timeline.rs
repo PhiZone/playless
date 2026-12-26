@@ -171,19 +171,19 @@ impl MusicalTimeline {
         &self.timing_events
     }
 
-    /// Editor-friendly live replacement of the TempoMap (increments `version`).
+    /// Replaces the `TempoMap` in place and increments `version`.
     pub fn replace_tempo_map(&mut self, tempo_map: TempoMap) {
         self.tempo_map = tempo_map;
         self.version += 1;
     }
 
-    /// Editor-friendly live replacement of MeterMap (increments `version`).
+    /// Replaces the `MeterMap` in place and increments `version`.
     pub fn replace_meter_map(&mut self, meter_map: MeterMap) {
         self.meter_map = meter_map;
         self.version += 1;
     }
 
-    /// Editor-friendly live replacement of TimingEvents (increments `version`).
+    /// Replaces the `TimingEvent` list in place and increments `version`.
     pub fn set_timing_events(&mut self, mut events: Vec<TimingEvent>) {
         events.sort_by_key(TimingEvent::beat);
         self.timing_events = events;

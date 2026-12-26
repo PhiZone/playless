@@ -1,6 +1,6 @@
 # PZC/1 Chart Format Overview
 
-**PhiZone Chart (`pzc/1`)** is a mode-extensible, declarative chart format designed for deterministic rhythm gameplay, visual effects, and bidirectional chart editor integration.
+**PhiZone Chart (`pzc/1`)** is a mode-extensible, declarative chart format designed for deterministic rhythm gameplay, visual effects, and programmatic scene inspection and mutation.
 
 > For the complete specification, tutorials, mode extensions, and auto-generated schema reference, see the standalone documentation site: **[PhiZone/pzc-docs](https://github.com/PhiZone/pzc-docs)**.
 

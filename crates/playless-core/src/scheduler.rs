@@ -8,7 +8,7 @@ pub struct ScheduledEvent<T> {
 }
 
 /// Deterministic timeline event scheduler supporting forward progression,
-/// arbitrary seeking (for scrubbing/looping), and live event replacement (for chart editing).
+/// arbitrary seeking, and in-place event replacement.
 #[derive(Clone, Debug)]
 pub struct EventScheduler<T> {
     events: Vec<ScheduledEvent<T>>,

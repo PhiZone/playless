@@ -1099,7 +1099,7 @@ impl<M: GameMode, C: ClockProvider> Session<M, C> {
         self.build_frame_at(time, viewport)
     }
 
-    /// Stateless evaluation for offline rendering, Golden Tests, or paused editor scrubbing.
+    /// Evaluates mode state and builds a frame at `time` without advancing playback transport.
     pub fn evaluate_offline(&mut self, time: MusicTime, viewport: ViewportMetrics) -> &FramePacket {
         self.last_render_time = time;
         self.last_judge_time =

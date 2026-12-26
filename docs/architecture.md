@@ -43,7 +43,7 @@
 - **Sandboxed WGSL post-processing**: Custom `.wgsl` fragment modules are statically validated by `naga` (`playless-assets::validate_shader_wgsl`) against a fixed 4-binding ABI (`globals`, `src_tex`, `src_sampler`, `fx`), rejecting `discard`, storage buffers, push constants, unbounded loops, and expression/sample budget overflows.
 
 ### Determinism & Headless Replay
-- **Dual evaluation**: Stateless timeline evaluation supports instant scrubbing and editor live preview; stateful `step()` + `snapshot()`/`restore()` drives live play, deterministic `.pzr` replay verification, and parallel segmented video export.
+- **Dual evaluation**: Stateless timeline evaluation supports random-access sampling at arbitrary timestamps; stateful `step()` + `snapshot()`/`restore()` drives live play, deterministic `.pzr` replay verification, and parallel segmented video export.
 
 ### External Resource Packs & Assets
 - Core crates embed only lightweight Latin UI fonts (~310 KiB total). Skin textures, hit sounds, ending music, and CJK fallback fonts are loaded at runtime from external resource packs or host-supplied byte buffers, keeping all published crates well below crates.io size limits.

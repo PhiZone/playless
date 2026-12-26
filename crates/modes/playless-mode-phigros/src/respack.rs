@@ -1265,29 +1265,4 @@ colorGood: 0x00112233
         assert_eq!(pack.hitsounds.tap.0, "click.ogg");
         assert_eq!(pack.hitsounds.tap.1, b"OggS-fake-payload");
     }
-
-    #[test]
-    fn official_phizone_pack_loads_when_present_in_downloads() {
-        let path =
-            Path::new(r"C:\Users\Naptie\Downloads\Phigros Official Reassembled Next (1).zip");
-        if !path.is_file() {
-            return;
-        }
-        let pack = PhigrosResourcePack::from_path(path).expect("load official PhiZone pack");
-        assert_eq!(pack.meta.name, "Phigros Official");
-        assert_eq!(pack.hit_effects.frame_w, 256);
-        assert_eq!(pack.hit_effects.frame_h, 256);
-        assert_eq!(pack.hit_effects.particle_count, 4);
-        assert_eq!(pack.hit_effects.particle_style, ParticleStyle::Square);
-        assert_eq!(pack.hitsounds.tap.0, "Tap.ogg");
-        assert_eq!(pack.fonts.ttf_faces.len(), 1);
-        assert!(
-            pack.fonts
-                .named_ttf_fonts
-                .iter()
-                .any(|(name, _)| name == "Saira-SourceHanSans")
-        );
-        assert_eq!(pack.ending_grades.len(), 8);
-        assert_eq!(pack.ending_music.len(), 5);
-    }
 }

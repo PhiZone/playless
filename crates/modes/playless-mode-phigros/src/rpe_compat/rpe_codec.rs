@@ -1606,7 +1606,7 @@ pub fn sample_rpe_chart_json() -> &'static str {
   "META": {
     "RPEVersion": 170,
     "name": "Playless Built-in Showcase",
-    "composer": "PhiZone Studio",
+    "composer": "PhiZone",
     "charter": "Playless Clean-Room",
     "level": "IN Lv.14",
     "offset": 0

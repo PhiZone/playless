@@ -99,7 +99,7 @@ impl PcmBuffer {
         }
     }
 
-    /// Extracts `(min, max)` amplitude peak buckets across all channels for Chart Editor waveforms.
+    /// Extracts per-bucket `(min, max)` amplitude envelopes across all channels.
     pub fn extract_waveform_peaks(&self, bucket_count: usize) -> Vec<(f32, f32)> {
         let frames = self.frame_count();
         if bucket_count == 0 || frames == 0 || self.channels == 0 {

@@ -242,7 +242,7 @@ pub trait GameMode {
     /// Deterministic gameplay / replay step using calibrated input events.
     fn step(&mut self, ctx: &StepContext, inputs: &[TimestampedInput]) -> StepOutput;
 
-    /// Stateless timeline evaluation for scrubbing, editor preview, and offline seeks.
+    /// Evaluates mode state at an arbitrary music time without prior step history.
     fn evaluate_at(&mut self, ctx: &EvalContext);
 
     /// Emits a GPU-agnostic `FramePacket` for the current state.
@@ -324,13 +324,13 @@ pub trait GameMode {
     }
 }
 
-/// Optional Chart Editor integration hooks for bidirectional picking and beat-grid/gizmo overlays.
-pub trait EditorInspectable: GameMode {
-    /// Returns a mode-defined chart element ID under `screen_px`, if any.
+/// Optional spatial inspection and overlay emission hooks for a [`GameMode`].
+pub trait SceneInspectable: GameMode {
+    /// Returns a mode-defined scene element identifier under `screen_px`, if any.
     fn hit_test(&self, screen_px: [f32; 2], ctx: &EvalContext) -> Option<u64>;
 
-    /// Appends editor-only visual overlays (beat grid, selection boxes, trajectories) into `out`.
-    fn build_editor_overlay(&self, ctx: &EvalContext, out: &mut FramePacket);
+    /// Appends diagnostic or structural overlay geometry (anchors, regions, bounds) into `out`.
+    fn build_overlay(&self, ctx: &EvalContext, out: &mut FramePacket);
 }
 
 #[cfg(test)]

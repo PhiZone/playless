@@ -15,6 +15,9 @@ pub const HUD_DEPTH_PROGRESS: f32 = 13.0;
 pub const HUD_DEPTH_NAME: f32 = 14.0;
 pub const HUD_DEPTH_LEVEL: f32 = 15.0;
 
+/// Sort key band for diagnostic/structural overlays rendered above all HUD elements.
+pub const SORT_OVERLAY: i32 = 16_000;
+
 #[inline]
 pub fn depth_to_sort_key(z: f32) -> i32 {
     (z.clamp(-2_000_000.0, 2_000_000.0) * 1000.0).round() as i32

@@ -9,8 +9,8 @@ pub struct ClockSnapshot {
     pub generation: u64,
 }
 
-/// Unified time authority interface across live audio playback, silent preview,
-/// scrubbing/looping in editors & Web Viewer, and deterministic offline rendering.
+/// Unified time authority supporting continuous playback, discontinuous seeks,
+/// looped intervals, and deterministic offline evaluation.
 pub trait ClockProvider {
     fn sample(&mut self, now: HostTime) -> ClockSnapshot;
     fn map_host_time(&self, event_host: HostTime) -> MusicTime;
@@ -30,7 +30,7 @@ fn wrap_loop(time: MusicTime, loop_region: Option<(MusicTime, MusicTime)>) -> Mu
     time
 }
 
-/// Deterministic manual clock for offline rendering, unit tests, and Golden Tests.
+/// Deterministic externally-driven clock advancing solely via explicit `set_time` / `advance_by` calls.
 #[derive(Clone, Debug)]
 pub struct ManualClock {
     time: MusicTime,
@@ -109,7 +109,7 @@ impl ClockProvider for ManualClock {
     }
 }
 
-/// Monotonic host clock for silent preview, Web autoplay-gated start, or Chart Editor scrubbing.
+/// Host-driven monotonic clock advancing linearly with wall time while playing.
 #[derive(Clone, Debug)]
 pub struct MonotonicClock {
     anchor_music: MusicTime,

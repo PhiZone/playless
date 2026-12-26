@@ -20,7 +20,7 @@ use playless_core::MusicalTimeline;
 use playless_draw::{FontId, FramePacket, QuadDraw, ShaderId, TextAlign, TextDraw};
 use playless_input::TimestampedInput;
 use playless_mode_api::{
-    AspectPolicy, EditorInspectable, EvalContext, GameMode, ModeError, ModeInfo, StepContext,
+    AspectPolicy, EvalContext, GameMode, ModeError, ModeInfo, SceneInspectable, StepContext,
     StepOutput,
 };
 
@@ -593,7 +593,7 @@ impl GameMode for PhigrosMode {
     }
 }
 
-impl EditorInspectable for PhigrosMode {
+impl SceneInspectable for PhigrosMode {
     fn hit_test(&self, screen_px: [f32; 2], ctx: &EvalContext) -> Option<u64> {
         let now_sec = ctx.music_time.as_secs_f64();
         let layout = self.layout(ctx.viewport);
@@ -612,7 +612,7 @@ impl EditorInspectable for PhigrosMode {
         None
     }
 
-    fn build_editor_overlay(&self, ctx: &EvalContext, out: &mut FramePacket) {
+    fn build_overlay(&self, ctx: &EvalContext, out: &mut FramePacket) {
         let now_sec = ctx.music_time.as_secs_f64();
         let layout = self.layout(ctx.viewport);
         let poses = evaluate_line_poses(&self.chart, now_sec, &layout, self.config.chart_flip);
@@ -623,7 +623,7 @@ impl EditorInspectable for PhigrosMode {
             }
             out.push_quad(
                 render::LAYER_STAGE,
-                render::SORT_EDITOR_OVERLAY,
+                render::SORT_OVERLAY,
                 QuadDraw::solid(
                     pose.center_px,
                     [10.0, 2.0],
@@ -633,7 +633,7 @@ impl EditorInspectable for PhigrosMode {
             );
             out.push_quad(
                 render::LAYER_STAGE,
-                render::SORT_EDITOR_OVERLAY,
+                render::SORT_OVERLAY,
                 QuadDraw::solid(
                     pose.center_px,
                     [2.0, 10.0],
@@ -643,7 +643,7 @@ impl EditorInspectable for PhigrosMode {
             );
             out.push_text(
                 render::LAYER_STAGE,
-                render::SORT_EDITOR_OVERLAY + 1,
+                render::SORT_OVERLAY + 1,
                 TextDraw::new(
                     [pose.center_px[0] + 10.0, pose.center_px[1] - 12.0],
                     11.0,
@@ -2283,7 +2283,7 @@ mod tests {
         assert_eq!(render::SORT_POST_FX_NONGOBAL, depth_to_sort_key(8.0) - 1);
         assert!(render::SORT_POST_FX_NONGOBAL > depth_to_sort_key(7.0));
         assert!(render::SORT_POST_FX_NONGOBAL < depth_to_sort_key(8.0));
-        assert!(render::SORT_EDITOR_OVERLAY > depth_to_sort_key(15.0));
+        assert!(render::SORT_OVERLAY > depth_to_sort_key(15.0));
     }
 
     #[test]

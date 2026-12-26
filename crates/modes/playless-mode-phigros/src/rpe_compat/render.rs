@@ -25,8 +25,6 @@ pub const SORT_BG: i32 = 0;
 /// PhiZone default non-global `targetRange` is `[0, 8)`: apply the shader after every
 /// gameplay object with depth `< 8` (including hit effects at depth 7) and before HUD.
 pub const SORT_POST_FX_NONGOBAL: i32 = 7_999;
-/// Editor overlay sits above all default HUD elements (max HUD depth = 15).
-pub const SORT_EDITOR_OVERLAY: i32 = 16_000;
 pub const SORT_POST_FX_GLOBAL: i32 = i32::MAX - 1;
 
 #[inline]

@@ -338,7 +338,7 @@ impl JudgeEngine {
         self.display_std_dev_ms.value()
     }
 
-    /// Stateless deterministic evaluation at `now_sec` (used for scrubbing & offline rendering).
+    /// Deterministically evaluates judgement state at `now_sec` without prior step history.
     /// Produces bit-identical scores, states, and hit effects regardless of seek order.
     pub fn evaluate_autoplay_at(
         &mut self,
