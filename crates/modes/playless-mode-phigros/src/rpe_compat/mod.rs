@@ -20,8 +20,8 @@ use playless_core::MusicalTimeline;
 use playless_draw::{FontId, FramePacket, QuadDraw, ShaderId, TextAlign, TextDraw};
 use playless_input::TimestampedInput;
 use playless_mode_api::{
-    AspectPolicy, EvalContext, GameMode, ModeError, ModeInfo, SceneInspectable, StepContext,
-    StepOutput,
+    AspectPolicy, EvalContext, GameMode, ModeError, ModeInfo, OverlayOptions, SceneHit,
+    SceneHitKind, SceneInspectable, StepContext, StepOutput,
 };
 
 pub use assets::{
@@ -594,7 +594,7 @@ impl GameMode for PhigrosMode {
 }
 
 impl SceneInspectable for PhigrosMode {
-    fn hit_test(&self, screen_px: [f32; 2], ctx: &EvalContext) -> Option<u64> {
+    fn hit_test(&self, screen_px: [f32; 2], ctx: &EvalContext) -> Option<SceneHit> {
         let now_sec = ctx.music_time.as_secs_f64();
         let layout = self.layout(ctx.viewport);
         let poses = evaluate_line_poses(&self.chart, now_sec, &layout, self.config.chart_flip);
@@ -605,14 +605,24 @@ impl SceneInspectable for PhigrosMode {
             let p = &poses[idx];
             let dx = screen_px[0] - p.center_px[0];
             let dy = screen_px[1] - p.center_px[1];
-            if dx * dx + dy * dy <= pick_r * pick_r {
-                return Some(idx as u64);
+            let dist_sq = dx * dx + dy * dy;
+            if dist_sq <= pick_r * pick_r {
+                return Some(SceneHit {
+                    id: format!("line_{idx}"),
+                    index: Some(idx as u64),
+                    kind: SceneHitKind::Node,
+                    local_pos: [dx as f64, dy as f64],
+                    distance_px: dist_sq.sqrt(),
+                });
             }
         }
         None
     }
 
-    fn build_overlay(&self, ctx: &EvalContext, out: &mut FramePacket) {
+    fn build_overlay(&self, ctx: &EvalContext, opts: &OverlayOptions, out: &mut FramePacket) {
+        if !opts.show_anchors && opts.selected_ids.is_empty() && opts.hovered_id.is_none() {
+            return;
+        }
         let now_sec = ctx.music_time.as_secs_f64();
         let layout = self.layout(ctx.viewport);
         let poses = evaluate_line_poses(&self.chart, now_sec, &layout, self.config.chart_flip);
@@ -621,25 +631,26 @@ impl SceneInspectable for PhigrosMode {
             if pose.alpha_raw < 0.0 {
                 continue;
             }
+            let id = format!("line_{idx}");
+            let is_selected = opts.selected_ids.iter().any(|s| s == &id);
+            if !opts.show_anchors && !is_selected && opts.hovered_id.as_deref() != Some(id.as_str())
+            {
+                continue;
+            }
+            let col = if is_selected {
+                [1.0, 0.82, 0.25, 0.95]
+            } else {
+                [0.25, 0.95, 0.65, 0.85]
+            };
             out.push_quad(
                 render::LAYER_STAGE,
                 render::SORT_OVERLAY,
-                QuadDraw::solid(
-                    pose.center_px,
-                    [10.0, 2.0],
-                    pose.rot_rad,
-                    [0.25, 0.95, 0.65, 0.85],
-                ),
+                QuadDraw::solid(pose.center_px, [10.0, 2.0], pose.rot_rad, col),
             );
             out.push_quad(
                 render::LAYER_STAGE,
                 render::SORT_OVERLAY,
-                QuadDraw::solid(
-                    pose.center_px,
-                    [2.0, 10.0],
-                    pose.rot_rad,
-                    [0.25, 0.95, 0.65, 0.85],
-                ),
+                QuadDraw::solid(pose.center_px, [2.0, 10.0], pose.rot_rad, col),
             );
             out.push_text(
                 render::LAYER_STAGE,
@@ -647,7 +658,7 @@ impl SceneInspectable for PhigrosMode {
                 TextDraw::new(
                     [pose.center_px[0] + 10.0, pose.center_px[1] - 12.0],
                     11.0,
-                    [0.4, 1.0, 0.75, 0.9],
+                    col,
                     TextAlign::Left,
                     format!("L{idx}"),
                 ),

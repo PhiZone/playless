@@ -5,26 +5,30 @@
 use std::path::Path;
 
 pub use playless_pzc::{
-    AssetKind, AssetSpec, Axis, BeatResolution, BundleLimits, CompiledAnimator, CompiledColor,
-    CompiledEffect, CompiledGate, CompiledHook, CompiledHookCommand, CompiledMask, CompiledNode,
-    CompiledNodeKind, CompiledNoteInfo, CompiledNumber, CompiledPathLayout, CompiledPlayback,
-    CompiledProject, CompiledScroll, CompiledSource, CompiledStaticEvent, CompiledTextRun,
-    CompiledTextStyle, CompiledTransform, CompiledTypedProperty, CompiledVec2, CompiledWhen,
-    DEFAULT_MAX_ASPECT, DEFAULT_MIN_ASPECT, DetectedFormat, Diagnostic, DiagnosticSeverity,
-    DiagnosticStage, EdgeKind, EffectFallback, EffectSpec, EvalPath, EvalPathSeg, EvalRegion,
-    EvalShape, EvalShapeKind, EvaluatedNodePose, EvaluatedTransform, ExprAst, ExprDeps, ExprEnv,
-    ExprValue, FillRule, GateRelease, HitPhasesSpec, HitSampleAt, HookOnce, HookTrigger,
-    JudgeGrade, LayerOp, LinearColor, MaskSpec, MaskStage, Mat2D, MediaFit, MetaSpec,
-    ModeCapabilityDoc, ModeFieldDoc, ModeNoteTypeDoc, ModeSpecId, ModeVarDoc, NodeKindSpec,
-    NodeKindTag, NodeSpec, PZC_FORMAT_VERSION, PathOrient, PathOverflow, PermissiveModeSchema,
-    PhizoneBundle, PhizoneProject, PhizoneTimeline, PzcBundle, PzcModeSchema, PzcProject,
-    RuleEvalSnapshot, SAFE_INT_MAX, SAFE_INT_MIN, ScrollUnit, ShaderDefault, ShaderInputSpec,
-    ShapeKindSpec, ShapeSpec, SignalSnapshot, StageLayout, StateValue, TextAlignSpec, TimePhase,
-    TimeResolution, TimeSpec, TimingError, TrackSampleCtx, ValueType,
-    analyze_chart_capabilities_and_budgets, ast, bundle, channel, clipped_ease_max_deviation,
-    compiler, compute_bundle_hash, detect_json_text, eval_clipped_ease, eval_cubic_bezier,
-    eval_expr, eval_raw_ease, expr, geometry, json_strict, mode_schema, parse_expr,
-    parse_strict_json, raw_ease_max_deviation, round_ties_even_ns, serialize, timing,
+    AssetKind, AssetSpec, Axis, BeatResolution, BundleLimits, ChannelLayerSamples,
+    ChannelSampleRequest, ChannelSampleValue, ChannelSamples, ChannelTarget, CompiledAnimator,
+    CompiledColor, CompiledEffect, CompiledGate, CompiledHook, CompiledHookCommand, CompiledMask,
+    CompiledNode, CompiledNodeKind, CompiledNoteInfo, CompiledNumber, CompiledPathLayout,
+    CompiledPlayback, CompiledProject, CompiledScroll, CompiledSource, CompiledStaticEvent,
+    CompiledTextRun, CompiledTextStyle, CompiledTransform, CompiledTypedProperty, CompiledVec2,
+    CompiledWhen, DEFAULT_MAX_ASPECT, DEFAULT_MIN_ASPECT, DetectedFormat, Diagnostic,
+    DiagnosticSeverity, DiagnosticStage, EdgeKind, EffectFallback, EffectSpec, EvalPath,
+    EvalPathSeg, EvalRegion, EvalShape, EvalShapeKind, EvaluatedNodePose, EvaluatedTransform,
+    ExprAst, ExprDeps, ExprEnv, ExprValue, FillRule, GateRelease, HitPhasesSpec, HitSampleAt,
+    HookOnce, HookTrigger, JudgeGrade, LayerOp, LinearColor, MaskSpec, MaskStage, Mat2D, MediaFit,
+    MetaSpec, ModeCapabilityDescriptor, ModeCapabilityDoc, ModeFieldDescriptor, ModeFieldDoc,
+    ModeNoteTypeDescriptor, ModeNoteTypeDoc, ModeSchemaDescriptor, ModeSpatialDomain, ModeSpecId,
+    ModeVarDescriptor, ModeVarDoc, NodeKindSpec, NodeKindTag, NodeSpec, PZC_FORMAT_VERSION,
+    PatchReport, PathOrient, PathOverflow, PermissiveModeSchema, PhizoneBundle, PhizoneProject,
+    PhizoneTimeline, PzcBundle, PzcModeSchema, PzcPatch, PzcProject, RuleEvalSnapshot,
+    SAFE_INT_MAX, SAFE_INT_MIN, SampleDomain, SceneNodeSnapshot, SceneSnapshot, SceneStageSnapshot,
+    SceneTransformSnapshot, ScrollUnit, ShaderDefault, ShaderInputSpec, ShapeKindSpec, ShapeSpec,
+    SignalSnapshot, StageLayout, StateValue, TextAlignSpec, TimePhase, TimeResolution, TimeSpec,
+    TimingError, TrackSampleCtx, ValueType, analyze_chart_capabilities_and_budgets, ast, bundle,
+    channel, clipped_ease_max_deviation, compiler, compute_bundle_hash, detect_json_text,
+    eval_clipped_ease, eval_cubic_bezier, eval_expr, eval_raw_ease, expr, geometry, json_strict,
+    mode_schema, parse_expr, parse_strict_json, patch, query, raw_ease_max_deviation,
+    round_ties_even_ns, serialize, timing, validate, validate_project, validate_project_str,
 };
 
 pub const PHIGROS_MODE_ID: &str = "phigros";
@@ -235,6 +239,13 @@ impl PzcModeSchema for PhigrosPzcSchema {
 
     fn mode_readonly_vars(&self) -> &'static [ModeVarDoc] {
         PHIGROS_MODE_VARS
+    }
+
+    fn spatial_domain(&self) -> ModeSpatialDomain {
+        ModeSpatialDomain::ContinuousAxis {
+            min: -675.0,
+            max: 675.0,
+        }
     }
 }
 

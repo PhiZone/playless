@@ -1700,7 +1700,7 @@ fn emit_shape_fill(
     }
 }
 
-fn emit_region_stroke(
+pub(crate) fn emit_region_stroke(
     region: &EvalRegion,
     width_du: f64,
     color: [f32; 4],

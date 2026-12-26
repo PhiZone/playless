@@ -844,7 +844,7 @@ pub fn eval_num_source(
     }
 }
 
-fn eval_color_source(
+pub fn eval_color_source(
     s: &CompiledSource<LinearColor>,
     tctx: &TrackSampleCtx,
     env: &dyn ExprEnv,
@@ -856,10 +856,10 @@ fn eval_color_source(
     }
 }
 
-struct LayerOverlayEnv<'a> {
-    inner: &'a dyn ExprEnv,
-    prev: ExprValue,
-    results: &'a [(&'a str, ExprValue)],
+pub(crate) struct LayerOverlayEnv<'a> {
+    pub(crate) inner: &'a dyn ExprEnv,
+    pub(crate) prev: ExprValue,
+    pub(crate) results: &'a [(&'a str, ExprValue)],
 }
 
 impl<'a> ExprEnv for LayerOverlayEnv<'a> {

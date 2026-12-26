@@ -17,7 +17,8 @@ use crate::timing::{
 
 pub const PZC_FORMAT_VERSION: &str = "pzc/1";
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum DiagnosticStage {
     Structure,
     Semantic,
@@ -25,14 +26,16 @@ pub enum DiagnosticStage {
     Runtime,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum DiagnosticSeverity {
     Error,
     Warning,
     Info,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Diagnostic {
     pub stage: DiagnosticStage,
     pub severity: DiagnosticSeverity,
@@ -2253,7 +2256,7 @@ fn parse_p_ratios(val: &JsonValue, ptr: &str) -> Result<PRatios, Diagnostic> {
     }
 }
 
-fn parse_variable(val: &JsonValue, ptr: &str) -> Result<TypedProperty, Diagnostic> {
+pub(crate) fn parse_variable(val: &JsonValue, ptr: &str) -> Result<TypedProperty, Diagnostic> {
     let obj = expect_object(val, ptr)?;
     check_allowed_keys(obj, ptr, &["type", "value"])?;
     let ty = expect_string(req(obj, "type", ptr)?, &join_pointer(ptr, "type"))?;
@@ -2319,7 +2322,7 @@ fn parse_fx_value(val: &JsonValue, ptr: &str) -> Result<TypedProperty, Diagnosti
     }
 }
 
-fn parse_meta(val: &JsonValue, ptr: &str) -> Result<MetaSpec, Diagnostic> {
+pub(crate) fn parse_meta(val: &JsonValue, ptr: &str) -> Result<MetaSpec, Diagnostic> {
     let obj = expect_object(val, ptr)?;
     check_allowed_keys(obj, ptr, &["title", "artist", "authors", "level", "cover"])?;
     let mut authors = Vec::new();
@@ -2353,7 +2356,7 @@ fn parse_meta(val: &JsonValue, ptr: &str) -> Result<MetaSpec, Diagnostic> {
     })
 }
 
-fn parse_stage(val: &JsonValue, ptr: &str) -> Result<StageSpec, Diagnostic> {
+pub(crate) fn parse_stage(val: &JsonValue, ptr: &str) -> Result<StageSpec, Diagnostic> {
     let obj = expect_object(val, ptr)?;
     check_allowed_keys(obj, ptr, &["design", "minAspect", "maxAspect", "aspects"])?;
     let design_ptr = join_pointer(ptr, "design");
@@ -2406,8 +2409,11 @@ fn parse_stage(val: &JsonValue, ptr: &str) -> Result<StageSpec, Diagnostic> {
     })
 }
 
-fn parse_assets(val: &JsonValue, ptr: &str) -> Result<BTreeMap<String, AssetSpec>, Diagnostic> {
-    parse_id_map(val, ptr, |av, ap| {
+pub(crate) fn parse_assets(val: &JsonValue, ptr: &str) -> Result<BTreeMap<String, AssetSpec>, Diagnostic> {
+    parse_id_map(val, ptr, parse_single_asset)
+}
+
+pub(crate) fn parse_single_asset(av: &JsonValue, ap: &str) -> Result<AssetSpec, Diagnostic> {
         let obj = expect_object(av, ap)?;
         let kind_str = expect_string(req(obj, "kind", ap)?, &join_pointer(ap, "kind"))?;
         let kind = match kind_str {
@@ -2540,10 +2546,9 @@ fn parse_assets(val: &JsonValue, ptr: &str) -> Result<BTreeMap<String, AssetSpec
                 inputs: BTreeMap::new(),
             })
         }
-    })
 }
 
-fn parse_timing(val: &JsonValue, ptr: &str) -> Result<TimingSpec, Diagnostic> {
+pub(crate) fn parse_timing(val: &JsonValue, ptr: &str) -> Result<TimingSpec, Diagnostic> {
     let obj = expect_object(val, ptr)?;
     check_allowed_keys(
         obj,
@@ -2901,7 +2906,7 @@ fn parse_timing(val: &JsonValue, ptr: &str) -> Result<TimingSpec, Diagnostic> {
     })
 }
 
-fn parse_scroll(val: &JsonValue, ptr: &str) -> Result<ScrollSpec, Diagnostic> {
+pub(crate) fn parse_scroll(val: &JsonValue, ptr: &str) -> Result<ScrollSpec, Diagnostic> {
     let obj = expect_object(val, ptr)?;
     check_allowed_keys(obj, ptr, &["unit", "speed"])?;
     let unit = match expect_string(req(obj, "unit", ptr)?, &join_pointer(ptr, "unit"))? {
@@ -2977,7 +2982,7 @@ fn parse_fill_rule(obj: &JsonObject, ptr: &str) -> Result<FillRule, Diagnostic> 
     }
 }
 
-fn parse_shape(val: &JsonValue, ptr: &str) -> Result<ShapeSpec, Diagnostic> {
+pub(crate) fn parse_shape(val: &JsonValue, ptr: &str) -> Result<ShapeSpec, Diagnostic> {
     let obj = expect_object(val, ptr)?;
     let kind_str = expect_string(req(obj, "kind", ptr)?, &join_pointer(ptr, "kind"))?;
     let transform = match obj.get("transform") {
@@ -3647,7 +3652,7 @@ fn parse_media_fit(obj: &JsonObject, ptr: &str) -> Result<MediaFit, Diagnostic> 
     }
 }
 
-fn parse_node(
+pub(crate) fn parse_node(
     val: &JsonValue,
     ptr: &str,
     schema: &dyn PzcModeSchema,
@@ -4030,7 +4035,7 @@ fn parse_node(
     })
 }
 
-fn parse_animator(val: &JsonValue, ptr: &str) -> Result<AnimatorSpec, Diagnostic> {
+pub(crate) fn parse_animator(val: &JsonValue, ptr: &str) -> Result<AnimatorSpec, Diagnostic> {
     let obj = expect_object(val, ptr)?;
     check_allowed_keys(
         obj,
@@ -4177,7 +4182,7 @@ fn parse_animator(val: &JsonValue, ptr: &str) -> Result<AnimatorSpec, Diagnostic
     })
 }
 
-fn parse_event(val: &JsonValue, ptr: &str) -> Result<EventSpec, Diagnostic> {
+pub(crate) fn parse_event(val: &JsonValue, ptr: &str) -> Result<EventSpec, Diagnostic> {
     let obj = expect_object(val, ptr)?;
     check_allowed_keys(obj, ptr, &["id", "at", "name"])?;
     Ok(EventSpec {
@@ -4187,7 +4192,7 @@ fn parse_event(val: &JsonValue, ptr: &str) -> Result<EventSpec, Diagnostic> {
     })
 }
 
-fn parse_rules(
+pub(crate) fn parse_rules(
     val: &JsonValue,
     ptr: &str,
     schema: &dyn PzcModeSchema,

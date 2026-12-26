@@ -7,13 +7,16 @@
 
 use std::collections::HashMap;
 
-use crate::pzc::{CompiledProject, PhizoneBundle, PhizoneProject};
+use crate::pzc::{
+    ChannelSampleRequest, ChannelSamples, CompiledProject, Diagnostic, PatchReport,
+    PhigrosPzcSchema, PhizoneBundle, PhizoneProject, PzcPatch, SceneSnapshot,
+};
 use playless_core::{MusicTime, MusicalTimeline};
-use playless_draw::{FramePacket, TextureId};
+use playless_draw::{FramePacket, QuadDraw, TextAlign, TextDraw, TextureId};
 use playless_input::TimestampedInput;
 use playless_mode_api::{
-    AspectPolicy, AudioTrigger, EvalContext, GameMode, ModeError, ModeInfo, RunSummary,
-    StepContext, StepOutput, ViewportMetrics,
+    AspectPolicy, AudioTrigger, EvalContext, GameMode, ModeError, ModeInfo, OverlayOptions,
+    RunSummary, SceneHit, SceneHitKind, SceneInspectable, StepContext, StepOutput, ViewportMetrics,
 };
 
 use crate::judge::{
@@ -164,6 +167,85 @@ impl PhigrosMode {
         self.judge.autoplay = autoplay;
         self.judge.reset(&self.compiled, self.now_ns);
         self.outro_flushed = false;
+    }
+
+    /// Replaces the compiled chart in place while preserving uploaded GPU [`AssetBindings`]
+    /// and custom hitsound slot mappings, then resyncs judgement state to the current timestamp.
+    pub fn update_compiled(&mut self, compiled: CompiledProject) {
+        let profile = if self.config.challenge_mode {
+            JudgementProfile::challenge()
+        } else {
+            JudgementProfile::standard()
+        };
+        let saved_hitsounds = std::mem::take(&mut self.judge.custom_hitsound_slots);
+        let mut judge = JudgeEngine::new(
+            &compiled,
+            self.config.autoplay,
+            profile,
+            self.config.dpi,
+        );
+        judge.flip = self.config.flip;
+        judge.custom_hitsound_slots = saved_hitsounds;
+        judge.emit_autoplay_hitsounds = !self.external_autoplay_hitsounds;
+
+        if self.config.duration_sec.is_none() {
+            let mut last_ns: i64 = 0;
+            for n in &judge.playable_notes {
+                last_ns = last_ns.max(n.info.until_ns.unwrap_or(n.info.at_ns));
+            }
+            for ev in &compiled.static_events {
+                last_ns = last_ns.max(ev.time_ns);
+            }
+            self.duration_sec = (last_ns as f64 * 1e-9 + 1.0).max(4.0);
+            self.config.render.duration_sec = self.duration_sec;
+        }
+
+        self.compiled = compiled;
+        self.judge = judge;
+        self.outro_flushed = self.now_ns >= (self.duration_sec * 1e9).round() as i64;
+        self.judge.suppress_sound_and_fx_until_ns = Some(self.now_ns);
+        if self.config.autoplay {
+            let mut dummy = Vec::new();
+            let _ = self.judge.step(
+                &self.compiled,
+                self.now_ns,
+                self.now_ns,
+                1.0,
+                [1920.0, 1080.0],
+                &[],
+                &[],
+                &mut dummy,
+            );
+        }
+        self.judge.suppress_sound_and_fx_until_ns = None;
+    }
+
+    /// Applies a structured [`PzcPatch`] atomically while preserving uploaded GPU [`AssetBindings`].
+    pub fn apply_patch(&mut self, patch: &PzcPatch) -> Result<PatchReport, Diagnostic> {
+        let mut next = self.compiled.clone();
+        let report = next.apply_patch(patch, &PhigrosPzcSchema)?;
+        self.update_compiled(next);
+        Ok(report)
+    }
+
+    /// Evaluates a serializable read-only [`SceneSnapshot`] at `ctx`.
+    pub fn query_scene(&self, ctx: &EvalContext) -> Result<SceneSnapshot, String> {
+        let time_ns = ctx.music_time.as_nanos();
+        let vp = [
+            ctx.viewport.physical_px[0].max(1) as f64,
+            ctx.viewport.physical_px[1].max(1) as f64,
+        ];
+        let vis_snap = self.judge.visual_snapshot(&self.compiled, time_ns);
+        self.compiled.query_scene(time_ns, vp, &vis_snap)
+    }
+
+    /// Samples a property channel or variable across a beat or second range.
+    pub fn sample_channel(
+        &self,
+        req: &ChannelSampleRequest,
+    ) -> Result<ChannelSamples, String> {
+        let vis_snap = self.judge.visual_snapshot(&self.compiled, self.now_ns);
+        self.compiled.sample_channel(req, &vis_snap)
     }
 
     pub fn build_frame_with_stats(
@@ -539,6 +621,349 @@ impl GameMode for PhigrosMode {
         self.now_ns = now;
         self.outro_flushed = flushed;
         Ok(())
+    }
+}
+
+impl SceneInspectable for PhigrosMode {
+    fn hit_test(&self, screen_px: [f32; 2], ctx: &EvalContext) -> Option<SceneHit> {
+        let time_ns = ctx.music_time.as_nanos();
+        let vp = [
+            ctx.viewport.physical_px[0].max(1) as f64,
+            ctx.viewport.physical_px[1].max(1) as f64,
+        ];
+        let vis_snap = self.judge.visual_snapshot(&self.compiled, time_ns);
+        let (stage, vars, poses) = self.compiled.eval_scene_at(time_ns, vp, &vis_snap).ok()?;
+        let pt_px = [screen_px[0] as f64, screen_px[1] as f64];
+        let stage_pt = stage.px_to_stage(pt_px);
+        let scale = ctx.viewport.scale_factor.max(0.5) as f64;
+        let pick_r = 24.0 * scale;
+        let beat = self.compiled.timeline.beat_at_ns(time_ns);
+        let music_sec = time_ns as f64 * 1e-9;
+
+        // Order active visible nodes front-to-back by `(z_index, idx)`.
+        let mut order: Vec<usize> = (0..self.compiled.nodes.len())
+            .filter(|&i| {
+                let cn = &self.compiled.nodes[i];
+                let active = cn.start_ns.is_none_or(|s| time_ns >= s)
+                    && cn.end_ns.is_none_or(|e| time_ns < e);
+                active && poses[i].visible
+            })
+            .collect();
+        order.sort_by(|&a, &b| {
+            poses[b]
+                .z_index
+                .total_cmp(&poses[a].z_index)
+                .then_with(|| b.cmp(&a))
+        });
+
+        for idx in order {
+            let spec = &self.compiled.project.nodes[idx];
+            let cn = &self.compiled.nodes[idx];
+            let pose = &poses[idx];
+            let local_pos = pose
+                .world
+                .inverse()
+                .map(|inv| inv.transform_point(stage_pt))
+                .unwrap_or([0.0, 0.0]);
+
+            match (&spec.kind, &cn.kind) {
+                (crate::pzc::NodeKindSpec::Note { .. }, crate::pzc::CompiledNodeKind::Note) => {
+                    let note_stage = pose.world.transform_point([0.0, 0.0]);
+                    let note_px = stage.stage_to_px(note_stage);
+                    let dist = ((pt_px[0] - note_px[0]).powi(2) + (pt_px[1] - note_px[1]).powi(2))
+                        .sqrt();
+                    if dist <= pick_r {
+                        return Some(SceneHit {
+                            id: spec.id.clone(),
+                            index: Some(idx as u64),
+                            kind: SceneHitKind::NoteHead,
+                            local_pos,
+                            distance_px: dist as f32,
+                        });
+                    }
+                }
+                (
+                    crate::pzc::NodeKindSpec::Shape { .. },
+                    crate::pzc::CompiledNodeKind::Shape { geometry, .. },
+                ) => {
+                    let tctx = crate::pzc::TrackSampleCtx {
+                        beat,
+                        second: music_sec,
+                        ..Default::default()
+                    };
+                    if let Ok(region) = self.compiled.eval_region_source(
+                        geometry,
+                        pose.world,
+                        &tctx,
+                        stage,
+                        &vars,
+                        &poses,
+                        &vis_snap,
+                        Some(idx),
+                        None,
+                    ) && region.contains(stage_pt)
+                    {
+                        return Some(SceneHit {
+                            id: spec.id.clone(),
+                            index: Some(idx as u64),
+                            kind: SceneHitKind::Shape,
+                            local_pos,
+                            distance_px: 0.0,
+                        });
+                    }
+                }
+                (
+                    crate::pzc::NodeKindSpec::Image { .. }
+                    | crate::pzc::NodeKindSpec::Sprite { .. }
+                    | crate::pzc::NodeKindSpec::Video { .. },
+                    crate::pzc::CompiledNodeKind::Image { size, .. }
+                    | crate::pzc::CompiledNodeKind::Sprite { size, .. }
+                    | crate::pzc::CompiledNodeKind::Video { size, .. },
+                ) => {
+                    let tctx = crate::pzc::TrackSampleCtx {
+                        beat,
+                        second: music_sec,
+                        ..Default::default()
+                    };
+                    let env = crate::pzc::compiler::ProjectEvalEnv {
+                        compiled: &self.compiled,
+                        tctx,
+                        stage: Some(stage),
+                        viewport_aspect: vp[0] / vp[1],
+                        rule_snap: &vis_snap,
+                        var_values: &vars,
+                        node_poses: crate::pzc::compiler::PoseView::Ready(&poses),
+                        self_idx: Some(idx),
+                        parent_idx: cn.parent_idx,
+                        base_pose: None,
+                        anim_value: None,
+                        auto_progress: None,
+                        hit_space: None,
+                    };
+                    if let Ok(sz) = size.eval(&tctx, &env)
+                        && local_pos[0].abs() <= sz[0] * 0.5
+                        && local_pos[1].abs() <= sz[1] * 0.5
+                    {
+                        return Some(SceneHit {
+                            id: spec.id.clone(),
+                            index: Some(idx as u64),
+                            kind: SceneHitKind::Node,
+                            local_pos,
+                            distance_px: 0.0,
+                        });
+                    }
+                }
+                _ => {
+                    let pivot_px = stage.stage_to_px(pose.world_pivot);
+                    let dist = ((pt_px[0] - pivot_px[0]).powi(2)
+                        + (pt_px[1] - pivot_px[1]).powi(2))
+                    .sqrt();
+                    if dist <= pick_r {
+                        return Some(SceneHit {
+                            id: spec.id.clone(),
+                            index: Some(idx as u64),
+                            kind: SceneHitKind::Node,
+                            local_pos,
+                            distance_px: dist as f32,
+                        });
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn build_overlay(&self, ctx: &EvalContext, opts: &OverlayOptions, out: &mut FramePacket) {
+        let time_ns = ctx.music_time.as_nanos();
+        let vp = [
+            ctx.viewport.physical_px[0].max(1) as f64,
+            ctx.viewport.physical_px[1].max(1) as f64,
+        ];
+        let vis_snap = self.judge.visual_snapshot(&self.compiled, time_ns);
+        let Ok((stage, vars, poses)) = self.compiled.eval_scene_at(time_ns, vp, &vis_snap) else {
+            return;
+        };
+        let beat = self.compiled.timeline.beat_at_ns(time_ns);
+        let music_sec = time_ns as f64 * 1e-9;
+        let tctx = crate::pzc::TrackSampleCtx {
+            beat,
+            second: music_sec,
+            ..Default::default()
+        };
+        let base_sort = crate::depth::SORT_OVERLAY;
+        let mut stats = FrameStats::default();
+
+        // 1. Safe-frame / logical stage boundary
+        if opts.show_safe_frame {
+            let [x, y, w, h] = stage.rect_px;
+            let border = 2.0_f32;
+            let col = [0.22, 0.74, 0.97, 0.75];
+            let edges = [
+                ([x as f32 + w as f32 * 0.5, y as f32], [w as f32, border]),
+                (
+                    [x as f32 + w as f32 * 0.5, (y + h) as f32],
+                    [w as f32, border],
+                ),
+                ([x as f32, y as f32 + h as f32 * 0.5], [border, h as f32]),
+                (
+                    [(x + w) as f32, y as f32 + h as f32 * 0.5],
+                    [border, h as f32],
+                ),
+            ];
+            for (pos, size) in edges {
+                out.push_quad(
+                    crate::depth::LAYER_STAGE,
+                    base_sort,
+                    QuadDraw::solid(pos, size, 0.0, col),
+                );
+            }
+        }
+
+        // 2. Active input gates
+        if opts.show_gates {
+            let gate_col = [0.97, 0.32, 0.32, 0.85];
+            for gate in &self.compiled.gates {
+                if time_ns < gate.start_ns || time_ns >= gate.end_ns {
+                    continue;
+                }
+                if let Ok(region) = self.compiled.eval_region_source(
+                    &gate.region,
+                    crate::pzc::Mat2D::IDENTITY,
+                    &tctx,
+                    stage,
+                    &vars,
+                    &poses,
+                    &vis_snap,
+                    None,
+                    None,
+                ) {
+                    crate::render::emit_region_stroke(
+                        &region,
+                        4.0,
+                        gate_col,
+                        &stage,
+                        base_sort + 1,
+                        out,
+                        &mut stats,
+                    );
+                }
+            }
+        }
+
+        // 3. Custom hit regions for upcoming/active playable notes
+        if opts.show_hit_regions {
+            let hit_col = [0.2, 0.92, 0.85, 0.8];
+            for cn in &self.compiled.nodes {
+                let Some(note) = &cn.note else { continue };
+                if !note.playable {
+                    continue;
+                }
+                let end_ns = note.until_ns.unwrap_or(note.at_ns);
+                if time_ns < note.at_ns - 2_000_000_000 || time_ns > end_ns + 200_000_000 {
+                    continue;
+                }
+                if let Some(hr) = &note.hit_region {
+                    let pose = &poses[cn.idx];
+                    if let Ok(region) = self.compiled.eval_region_source(
+                        hr,
+                        pose.landing,
+                        &tctx,
+                        stage,
+                        &vars,
+                        &poses,
+                        &vis_snap,
+                        Some(cn.idx),
+                        None,
+                    ) {
+                        crate::render::emit_region_stroke(
+                            &region,
+                            3.0,
+                            hit_col,
+                            &stage,
+                            base_sort + 2,
+                            out,
+                            &mut stats,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 4. Node anchors, selection highlights & bounds
+        for (idx, spec) in self.compiled.project.nodes.iter().enumerate() {
+            let cn = &self.compiled.nodes[idx];
+            if cn.start_ns.is_some_and(|s| time_ns < s) || cn.end_ns.is_some_and(|e| time_ns >= e) {
+                continue;
+            }
+            let is_selected = opts.selected_ids.iter().any(|s| s == &spec.id);
+            let is_hovered = opts.hovered_id.as_deref() == Some(spec.id.as_str());
+            let show_this = opts.show_anchors || is_selected || is_hovered;
+            if !show_this {
+                continue;
+            }
+            let pose = &poses[idx];
+            let p_px = stage.stage_to_px(pose.world_pivot);
+            let center = [p_px[0] as f32, p_px[1] as f32];
+            let rot_rad = (pose.world_rotation as f32).to_radians();
+            let (col, arm) = if is_selected {
+                ([1.0, 0.82, 0.25, 0.98], 16.0_f32)
+            } else if is_hovered {
+                ([0.45, 0.88, 1.0, 0.95], 13.0_f32)
+            } else {
+                ([0.25, 0.95, 0.65, 0.78], 10.0_f32)
+            };
+            let sort = if is_selected {
+                base_sort + 5
+            } else {
+                base_sort + 3
+            };
+            out.push_quad(
+                crate::depth::LAYER_STAGE,
+                sort,
+                QuadDraw::solid(center, [arm, 2.0], rot_rad, col),
+            );
+            out.push_quad(
+                crate::depth::LAYER_STAGE,
+                sort,
+                QuadDraw::solid(center, [2.0, arm], rot_rad, col),
+            );
+            if is_selected || opts.show_bounds {
+                let box_sz = if is_selected { 26.0 } else { 18.0 };
+                let t = 1.5_f32;
+                let h = box_sz * 0.5;
+                out.push_quad(
+                    crate::depth::LAYER_STAGE,
+                    sort,
+                    QuadDraw::solid([center[0], center[1] - h], [box_sz, t], 0.0, col),
+                );
+                out.push_quad(
+                    crate::depth::LAYER_STAGE,
+                    sort,
+                    QuadDraw::solid([center[0], center[1] + h], [box_sz, t], 0.0, col),
+                );
+                out.push_quad(
+                    crate::depth::LAYER_STAGE,
+                    sort,
+                    QuadDraw::solid([center[0] - h, center[1]], [t, box_sz], 0.0, col),
+                );
+                out.push_quad(
+                    crate::depth::LAYER_STAGE,
+                    sort,
+                    QuadDraw::solid([center[0] + h, center[1]], [t, box_sz], 0.0, col),
+                );
+            }
+            out.push_text(
+                crate::depth::LAYER_STAGE,
+                sort + 1,
+                TextDraw::new(
+                    [center[0] + 10.0, center[1] - 12.0],
+                    11.0,
+                    col,
+                    TextAlign::Left,
+                    spec.id.clone(),
+                ),
+            );
+        }
     }
 }
 

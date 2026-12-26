@@ -324,13 +324,50 @@ pub trait GameMode {
     }
 }
 
+/// Classification of a scene element hit by [`SceneInspectable::hit_test`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SceneHitKind {
+    Node,
+    NoteHead,
+    NoteTail,
+    Shape,
+    JudgeRegion,
+    Gate,
+}
+
+/// Structured spatial pick result returned by [`SceneInspectable::hit_test`].
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SceneHit {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<u64>,
+    pub kind: SceneHitKind,
+    pub local_pos: [f64; 2],
+    pub distance_px: f32,
+}
+
+/// Toggleable overlay flags controlling [`SceneInspectable::build_overlay`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OverlayOptions {
+    pub selected_ids: Vec<String>,
+    pub hovered_id: Option<String>,
+    pub show_anchors: bool,
+    pub show_hit_regions: bool,
+    pub show_gates: bool,
+    pub show_safe_frame: bool,
+    pub show_bounds: bool,
+}
+
 /// Optional spatial inspection and overlay emission hooks for a [`GameMode`].
 pub trait SceneInspectable: GameMode {
-    /// Returns a mode-defined scene element identifier under `screen_px`, if any.
-    fn hit_test(&self, screen_px: [f32; 2], ctx: &EvalContext) -> Option<u64>;
+    /// Returns the topmost scene element hit under `screen_px`, if any.
+    fn hit_test(&self, screen_px: [f32; 2], ctx: &EvalContext) -> Option<SceneHit>;
 
     /// Appends diagnostic or structural overlay geometry (anchors, regions, bounds) into `out`.
-    fn build_overlay(&self, ctx: &EvalContext, out: &mut FramePacket);
+    fn build_overlay(&self, ctx: &EvalContext, opts: &OverlayOptions, out: &mut FramePacket);
 }
 
 #[cfg(test)]

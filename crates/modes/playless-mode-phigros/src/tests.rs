@@ -790,3 +790,97 @@ fn native_clip_slices_note_uv_and_hold_body_without_changing_judgement() {
     );
     assert_eq!(mode.judge.perfect, 1);
 }
+
+#[test]
+fn native_mode_patch_preserves_asset_bindings_and_scene_inspectable_picks_and_overlays() {
+    use crate::pzc::{ModeSpatialDomain, PhigrosPzcSchema, PzcModeSchema, PzcPatch};
+    use playless_draw::{FramePacket, TextureId};
+    use playless_mode_api::{OverlayOptions, SceneHitKind, SceneInspectable};
+
+    // 1. ModeSchemaDescriptor exports domain contract cleanly.
+    let desc = PhigrosPzcSchema.descriptor();
+    assert_eq!(desc.mode_id, "phigros");
+    assert_eq!(desc.supported_majors, vec![1]);
+    assert!(matches!(
+        desc.spatial_domain,
+        ModeSpatialDomain::ContinuousAxis { .. }
+    ));
+    assert!(desc.note_types.iter().any(|n| n.id == "hold" && n.requires_until));
+
+    // 2. Patch preserves uploaded GPU AssetBindings.
+    let src = r##"{
+        "format": "pzc/1",
+        "mode": "phigros/1",
+        "music": "bgm",
+        "assets": { "bgm": { "kind": "audio", "path": "bgm.ogg" } },
+        "timing": { "tempo": 120 },
+        "shapes": { "box": { "kind": "rect", "size": [200, 100] } },
+        "nodes": [
+            { "id": "rail", "kind": "group", "transform": { "position": [0, 0] } },
+            { "id": "panel", "kind": "shape", "parent": "rail", "geometry": { "shape": "box" }, "fill": "#ffffff80" },
+            { "id": "n1", "kind": "note", "parent": "rail", "type": "tap", "at": { "beat": 2 }, "transform": { "position": [0, 0] } }
+        ]
+    }"##;
+    let mut mode = PhigrosMode::from_json_str(
+        src,
+        PhigrosConfig {
+            autoplay: true,
+            ..Default::default()
+        },
+    )
+    .expect("load native mode");
+    mode.asset_bindings_mut()
+        .images
+        .insert("custom_tex".to_string(), (TextureId(2042), [512, 512]));
+
+    let patch = PzcPatch::UpsertNode {
+        node: serde_json::json!({
+            "id": "n1",
+            "kind": "note",
+            "parent": "rail",
+            "type": "tap",
+            "at": { "beat": 4 },
+            "transform": { "position": [100, 0] }
+        }),
+    };
+    let report = mode.apply_patch(&patch).expect("apply patch");
+    assert_eq!(report.touched_nodes, vec!["n1"]);
+    assert_eq!(
+        mode.config.render.assets.images.get("custom_tex"),
+        Some(&(TextureId(2042), [512, 512])),
+        "patch must preserve uploaded GPU AssetBindings"
+    );
+
+    // 3. Spatial hit_test & overlay emission work on native PZC scenes.
+    let vp = crate::mode::viewport_px(1920, 1080);
+    let ctx = EvalContext {
+        music_time: MusicTime::from_secs_f64(2.0), // Beat 4 @ 120 BPM
+        viewport: vp,
+    };
+    // Center of 1920x1080 is stage (0, 0), covered by `panel` rect [200, 100].
+    let hit = mode.hit_test([960.0, 540.0], &ctx).expect("should hit shape");
+    assert_eq!(hit.id, "panel");
+    assert_eq!(hit.kind, SceneHitKind::Shape);
+
+    let mut packet = FramePacket::default();
+    mode.build_overlay(
+        &ctx,
+        &OverlayOptions {
+            selected_ids: vec!["rail".to_string()],
+            hovered_id: Some("n1".to_string()),
+            show_anchors: true,
+            show_hit_regions: true,
+            show_gates: true,
+            show_safe_frame: true,
+            show_bounds: true,
+        },
+        &mut packet,
+    );
+    assert!(
+        packet
+            .layers
+            .iter()
+            .any(|l| l.sort_key >= crate::depth::SORT_OVERLAY && !l.quads.is_empty()),
+        "overlay must emit quads above HUD sort key"
+    );
+}

@@ -1722,4 +1722,9 @@ mod web_impl {
 }
 
 #[cfg(target_arch = "wasm32")]
+mod pzc_runtime;
+
+#[cfg(target_arch = "wasm32")]
+pub use pzc_runtime::PlaylessPzcRuntime;
+#[cfg(target_arch = "wasm32")]
 pub use web_impl::PlaylessWebViewer;

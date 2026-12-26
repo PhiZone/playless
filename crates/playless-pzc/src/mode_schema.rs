@@ -145,6 +145,71 @@ pub struct ModeFieldDoc {
     pub description: &'static str,
 }
 
+/// Spatial coordinate domain describing how a game mode arranges playable elements.
+#[derive(Copy, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ModeSpatialDomain {
+    /// Playable elements sit along a continuous 1D axis in design units (e.g. a judge line X axis).
+    ContinuousAxis { min: f64, max: f64 },
+    /// Playable elements occupy discrete indexed lanes (`0..count`).
+    DiscreteLanes { count: u32 },
+    /// Playable elements occupy an unconstrained 2D design-unit plane.
+    Planar2D,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModeNoteTypeDescriptor {
+    pub id: String,
+    pub requires_until: bool,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModeCapabilityDescriptor {
+    pub id: String,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModeVarDescriptor {
+    pub name: String,
+    pub value_type: String,
+    pub visual_only: bool,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModeFieldDescriptor {
+    pub name: String,
+    pub value_type: String,
+    pub required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    pub description: String,
+}
+
+/// Serializable domain descriptor exported from a [`PzcModeSchema`] implementation.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModeSchemaDescriptor {
+    pub mode_id: String,
+    pub supported_majors: Vec<u32>,
+    pub spatial_domain: ModeSpatialDomain,
+    pub capabilities: Vec<ModeCapabilityDescriptor>,
+    pub hud_slots: Vec<String>,
+    pub hit_actions: Vec<String>,
+    pub judge_grades: Vec<String>,
+    pub note_types: Vec<ModeNoteTypeDescriptor>,
+    pub mode_readonly_vars: Vec<ModeVarDescriptor>,
+    pub accepts_mode_config: bool,
+    pub mode_config_fields: Vec<ModeFieldDescriptor>,
+    pub note_extra_fields: Vec<ModeFieldDescriptor>,
+}
+
 /// Mode-specific schema and metadata contract registered into `playless-pzc`.
 pub trait PzcModeSchema {
     /// Mode identifier prefix (e.g. `"phigros"`).
@@ -184,6 +249,81 @@ pub trait PzcModeSchema {
     /// Whether this mode accepts an optional root `modeConfig` object.
     fn accepts_mode_config(&self) -> bool {
         !self.mode_config_fields().is_empty()
+    }
+
+    /// Spatial coordinate domain of playable elements for this mode.
+    fn spatial_domain(&self) -> ModeSpatialDomain {
+        ModeSpatialDomain::Planar2D
+    }
+
+    /// Exports a serializable domain descriptor derived directly from this schema contract.
+    fn descriptor(&self) -> ModeSchemaDescriptor {
+        ModeSchemaDescriptor {
+            mode_id: self.mode_id().to_string(),
+            supported_majors: self.supported_majors().to_vec(),
+            spatial_domain: self.spatial_domain(),
+            capabilities: self
+                .supported_capabilities()
+                .iter()
+                .map(|c| ModeCapabilityDescriptor {
+                    id: c.id.to_string(),
+                    description: c.description.to_string(),
+                })
+                .collect(),
+            hud_slots: self.hud_slots().iter().map(|s| (*s).to_string()).collect(),
+            hit_actions: self
+                .hit_actions()
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            judge_grades: self
+                .judge_grades()
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            note_types: self
+                .note_types()
+                .iter()
+                .map(|n| ModeNoteTypeDescriptor {
+                    id: n.id.to_string(),
+                    requires_until: n.requires_until,
+                    description: n.description.to_string(),
+                })
+                .collect(),
+            mode_readonly_vars: self
+                .mode_readonly_vars()
+                .iter()
+                .map(|v| ModeVarDescriptor {
+                    name: v.name.to_string(),
+                    value_type: v.value_type.as_name().to_string(),
+                    visual_only: v.visual_only,
+                    description: v.description.to_string(),
+                })
+                .collect(),
+            accepts_mode_config: self.accepts_mode_config(),
+            mode_config_fields: self
+                .mode_config_fields()
+                .iter()
+                .map(|f| ModeFieldDescriptor {
+                    name: f.name.to_string(),
+                    value_type: f.value_type.to_string(),
+                    required: f.required,
+                    default: f.default.map(str::to_string),
+                    description: f.description.to_string(),
+                })
+                .collect(),
+            note_extra_fields: self
+                .note_extra_fields()
+                .iter()
+                .map(|f| ModeFieldDescriptor {
+                    name: f.name.to_string(),
+                    value_type: f.value_type.to_string(),
+                    required: f.required,
+                    default: f.default.map(str::to_string),
+                    description: f.description.to_string(),
+                })
+                .collect(),
+        }
     }
 
     /// Validates an optional root `modeConfig` JSON value.

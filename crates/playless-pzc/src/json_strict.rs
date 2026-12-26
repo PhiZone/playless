@@ -121,6 +121,48 @@ impl JsonValue {
         }
     }
 
+    pub fn from_serde_value(value: &serde_json::Value) -> Result<Self, String> {
+        match value {
+            serde_json::Value::Null => Ok(Self::Null),
+            serde_json::Value::Bool(b) => Ok(Self::Bool(*b)),
+            serde_json::Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    Ok(Self::Int(i))
+                } else if let Some(u) = n.as_u64() {
+                    if let Ok(i) = i64::try_from(u) {
+                        Ok(Self::Int(i))
+                    } else {
+                        Ok(Self::Float(u as f64))
+                    }
+                } else if let Some(f) = n.as_f64() {
+                    if f.is_finite() {
+                        Ok(Self::Float(f))
+                    } else {
+                        Err("non-finite number".to_string())
+                    }
+                } else {
+                    Err("unsupported JSON number".to_string())
+                }
+            }
+            serde_json::Value::String(s) => Ok(Self::String(s.clone())),
+            serde_json::Value::Array(arr) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    out.push(Self::from_serde_value(item)?);
+                }
+                Ok(Self::Array(out))
+            }
+            serde_json::Value::Object(map) => {
+                let mut obj = JsonObject::new();
+                for (k, v) in map {
+                    obj.insert_unique(k.clone(), Self::from_serde_value(v)?)
+                        .map_err(|dup| format!("duplicate key `{dup}`"))?;
+                }
+                Ok(Self::Object(obj))
+            }
+        }
+    }
+
     pub fn as_safe_i64(&self) -> Option<i64> {
         self.as_exact_i64()
             .filter(|&n| (SAFE_INT_MIN..=SAFE_INT_MAX).contains(&n))

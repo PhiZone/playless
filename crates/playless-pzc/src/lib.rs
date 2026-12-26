@@ -13,10 +13,13 @@ pub mod expr;
 pub mod geometry;
 pub mod json_strict;
 pub mod mode_schema;
+pub mod patch;
+pub mod query;
 #[cfg(feature = "schema")]
 pub mod schema;
 pub mod serialize;
 pub mod timing;
+pub mod validate;
 
 pub use ast::{
     AssetKind, AssetSpec, Axis, Diagnostic, DiagnosticSeverity, DiagnosticStage, EdgeKind,
@@ -54,13 +57,21 @@ pub use geometry::{
 };
 pub use json_strict::{SAFE_INT_MAX, SAFE_INT_MIN, parse_strict_json};
 pub use mode_schema::{
-    ModeCapabilityDoc, ModeFieldDoc, ModeNoteTypeDoc, ModeSpecId, ModeVarDoc,
-    PermissiveModeSchema, PzcModeSchema, is_valid_capability_id, is_valid_mode_id,
+    ModeCapabilityDescriptor, ModeCapabilityDoc, ModeFieldDescriptor, ModeFieldDoc,
+    ModeNoteTypeDescriptor, ModeNoteTypeDoc, ModeSchemaDescriptor, ModeSpatialDomain, ModeSpecId,
+    ModeVarDescriptor, ModeVarDoc, PermissiveModeSchema, PzcModeSchema, is_valid_capability_id,
+    is_valid_mode_id,
+};
+pub use patch::{PatchReport, PzcPatch};
+pub use query::{
+    ChannelLayerSamples, ChannelSampleRequest, ChannelSampleValue, ChannelSamples, ChannelTarget,
+    SampleDomain, SceneNodeSnapshot, SceneSnapshot, SceneStageSnapshot, SceneTransformSnapshot,
 };
 pub use timing::{
     BeatResolution, PhizoneTimeline, TimePhase, TimeResolution, TimeSpec, TimingError,
     round_ties_even_ns,
 };
+pub use validate::{validate_project, validate_project_str};
 
 pub fn compile_project_str(src: &str) -> Result<CompiledProject, Diagnostic> {
     let project = parse_project_str(src)?;
@@ -361,5 +372,145 @@ mod tests {
             ]
         }"#;
         assert!(compile_project_str(parent_cycle).is_err());
+    }
+
+    #[test]
+    fn incremental_patch_fast_path_rollback_and_full_rebuild() {
+        let mut compiled = load_example("basic.json");
+        let original_a_ns = compiled.nodes[compiled.node_index["a"]]
+            .note
+            .as_ref()
+            .unwrap()
+            .at_ns;
+
+        let a_parent = compiled.project.nodes[compiled.node_index["a"]]
+            .parent
+            .clone()
+            .expect("fixture note `a` has parent");
+
+        // Fast-path: move note `a` from beat 4 (1.6s) to beat 5 (2.0s @ 150 BPM).
+        let patch = PzcPatch::UpsertNode {
+            node: serde_json::json!({
+                "id": "a",
+                "kind": "note",
+                "parent": a_parent,
+                "type": "tap",
+                "at": { "beat": 5 },
+                "transform": { "position": [120, 0] }
+            }),
+        };
+        let rep = compiled
+            .apply_patch(&patch, &PermissiveModeSchema)
+            .expect("fast patch succeeds");
+        assert!(!rep.full_rebuild, "expected fast-path in-place update");
+        assert_eq!(rep.touched_nodes, vec!["a"]);
+        assert_eq!(
+            compiled.nodes[compiled.node_index["a"]]
+                .note
+                .as_ref()
+                .unwrap()
+                .at_ns,
+            2_000_000_000
+        );
+        assert_ne!(original_a_ns, 2_000_000_000);
+
+        // Invalid patch rolls back atomically without mutating state.
+        let bad = PzcPatch::UpsertNode {
+            node: serde_json::json!({
+                "id": "a",
+                "kind": "note",
+                "parent": "nonexistent_parent",
+                "type": "tap",
+                "at": { "beat": 6 }
+            }),
+        };
+        assert!(compiled.apply_patch(&bad, &PermissiveModeSchema).is_err());
+        assert_eq!(
+            compiled.nodes[compiled.node_index["a"]]
+                .note
+                .as_ref()
+                .unwrap()
+                .at_ns,
+            2_000_000_000
+        );
+
+        // Topology patch triggers full rebuild cleanly.
+        let add_node = PzcPatch::UpsertNode {
+            node: serde_json::json!({
+                "id": "extra_note",
+                "kind": "note",
+                "parent": a_parent,
+                "type": "drag",
+                "at": { "beat": [5, 1, 2] }
+            }),
+        };
+        let rep2 = compiled
+            .apply_patch(&add_node, &PermissiveModeSchema)
+            .expect("insert node");
+        assert!(rep2.full_rebuild);
+        assert!(compiled.node_index.contains_key("extra_note"));
+    }
+
+    #[test]
+    fn non_short_circuiting_validator_collects_multiple_diagnostics() {
+        let broken = r#"{
+            "format": "pzc/1",
+            "mode": "phigros/1",
+            "music": "missing_bgm",
+            "assets": { "ok": { "kind": "audio", "path": "a.ogg" } },
+            "timing": { "tempo": 120 },
+            "nodes": [
+                { "id": "g1", "kind": "group", "parent": "missing_parent" },
+                { "id": "n1", "kind": "note", "type": "tap", "at": { "beat": 1 }, "scroll": "missing_scroll" }
+            ]
+        }"#;
+        let diags = validate_project_str(broken, &PermissiveModeSchema);
+        assert!(
+            diags.len() >= 3,
+            "expected at least 3 distinct diagnostics, got {}: {:?}",
+            diags.len(),
+            diags
+        );
+        assert!(diags.iter().any(|d| d.pointer == "/music"));
+        assert!(diags.iter().any(|d| d.pointer == "/nodes/0/parent"));
+        assert!(diags.iter().any(|d| d.pointer == "/nodes/1/scroll"));
+    }
+
+    #[test]
+    fn query_scene_and_sample_channel_match_evaluated_poses() {
+        let c = load_example("motion.json");
+        let snap = RuleEvalSnapshot::initial_for(&c.project);
+        let scene = c.query_scene(1_000_000_000, [1920.0, 1080.0], &snap).unwrap();
+        let rail = scene.nodes.iter().find(|n| n.id == "rail").unwrap();
+        assert!((rail.transform.position[0] - 40.0).abs() < 1e-6);
+        assert!((rail.transform.position[1] - 130.0).abs() < 1e-6);
+
+        let samples = c
+            .sample_channel(
+                &ChannelSampleRequest {
+                    target: ChannelTarget::NodeProperty {
+                        node_id: "rail".into(),
+                        property: "transform.position".into(),
+                    },
+                    domain: SampleDomain::Beat,
+                    start: 0.0,
+                    end: 2.0,
+                    samples: 5,
+                    include_layers: true,
+                    viewport_px: [1920.0, 1080.0],
+                },
+                &snap,
+            )
+            .unwrap();
+        assert_eq!(samples.coords.len(), 5);
+        assert_eq!(samples.values.len(), 5);
+        assert!(samples.base.is_some());
+        match samples.values[4] {
+            ChannelSampleValue::Vec2([x, y]) => {
+                assert!((x - 40.0).abs() < 1e-6, "x={x}");
+                assert!((y - 130.0).abs() < 1e-6, "y={y}");
+            }
+            ref other => panic!("expected Vec2, got {other:?}"),
+        }
     }
 }
