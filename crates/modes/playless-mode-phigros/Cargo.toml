@@ -9,6 +9,7 @@ description = "Phigros GameMode with native PhiZone charts and RPE compatibility
 
 [features]
 rpe-compat = []
+schema = ["playless-pzc/schema"]
 
 [dependencies]
 playless-assets.workspace = true
@@ -27,3 +28,4 @@ serde_yml.workspace = true
 
 [dev-dependencies]
 image.workspace = true
+jsonschema.workspace = true

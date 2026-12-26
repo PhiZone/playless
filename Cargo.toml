@@ -60,9 +60,11 @@ bytemuck = { version = "1.22", features = ["derive"] }
 cpal = "0.18.2"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+jsonschema = { version = "0.67.0", default-features = false }
 naga = { version = "31.0.1", features = ["wgsl-in", "glsl-in", "wgsl-out"] }
 pollster = "1.0"
 rtrb = "0.4.1"
+schemars = "1.2.3"
 symphonia = { version = "0.6.1", default-features = false, features = ["ogg", "vorbis", "mp3", "flac", "wav", "pcm", "aac", "isomp4", "aiff", "adpcm", "alac"] }
 winit = "0.30"
 

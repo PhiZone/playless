@@ -13,6 +13,8 @@ pub mod expr;
 pub mod geometry;
 pub mod json_strict;
 pub mod mode_schema;
+#[cfg(feature = "schema")]
+pub mod schema;
 pub mod serialize;
 pub mod timing;
 

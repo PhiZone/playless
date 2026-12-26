@@ -9,6 +9,7 @@ description = "Workspace automation tasks (PZC reference docs & JSON Schema gene
 
 [dependencies]
 playless-assets.workspace = true
-playless-pzc.workspace = true
+playless-package = { workspace = true, features = ["schema"] }
+playless-pzc = { workspace = true, features = ["schema"] }
 playless-mode-phigros.workspace = true
 serde_json.workspace = true

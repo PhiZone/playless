@@ -7,9 +7,17 @@ rust-version.workspace = true
 repository.workspace = true
 description = "Mode-agnostic PhiZone .pzp v1 multi-chart package container, manifest, integrity hashing, and budget inspection."
 
+[features]
+default = []
+schema = ["dep:schemars"]
+
 [dependencies]
 blake3.workspace = true
 image.workspace = true
+schemars = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 zip.workspace = true
+
+[dev-dependencies]
+jsonschema.workspace = true

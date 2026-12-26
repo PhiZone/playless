@@ -13,9 +13,13 @@ use std::process;
 
 use playless_assets::{POST_FX_BINDINGS, ShaderBudget};
 use playless_mode_phigros::pzc::PhigrosPzcSchema;
+use playless_package::{pzp_integrity_v1_schema, pzp_manifest_v1_schema};
 use playless_pzc::{
     EXPR_BUILTIN_FUNCTIONS, EXPR_BUILTIN_NAMESPACES, NODE_EXPR_PROPERTIES, PZC_FORMAT_VERSION,
-    PzcModeSchema, ValueType, ast::Ease, eval_raw_ease,
+    PzcModeSchema, ValueType,
+    ast::Ease,
+    eval_raw_ease,
+    schema::{pzc_mode_v1_schema, pzc_v1_schema},
 };
 
 const AUTO_HEADER: &str =
@@ -83,11 +87,35 @@ fn cmd_gen_pzc_docs(args: &[String]) -> Result<(), String> {
             .join("reference/modes")
             .join(format!("{}.md", schema.mode_id()));
         write_file(&mode_path, &render_mode_schema_md(schema))?;
+
+        let mode_schema_path = out_dir
+            .join("schema/modes")
+            .join(format!("{}-v1.schema.json", schema.mode_id()));
+        let mode_schema_json =
+            serde_json::to_string_pretty(&pzc_mode_v1_schema(schema, "../pzc-v1.schema.json"))
+                .map_err(|e| e.to_string())?;
+        write_file(&mode_schema_path, &format!("{mode_schema_json}\n"))?;
     }
 
+    let pzc_schema_json =
+        serde_json::to_string_pretty(&pzc_v1_schema(&schemas)).map_err(|e| e.to_string())?;
     write_file(
         &out_dir.join("schema/pzc-v1.schema.json"),
-        &render_pzc_envelope_schema(&schemas)?,
+        &format!("{pzc_schema_json}\n"),
+    )?;
+
+    let manifest_schema_json =
+        serde_json::to_string_pretty(&pzp_manifest_v1_schema()).map_err(|e| e.to_string())?;
+    write_file(
+        &out_dir.join("schema/pzp-manifest-v1.schema.json"),
+        &format!("{manifest_schema_json}\n"),
+    )?;
+
+    let integrity_schema_json =
+        serde_json::to_string_pretty(&pzp_integrity_v1_schema()).map_err(|e| e.to_string())?;
+    write_file(
+        &out_dir.join("schema/pzp-integrity-v1.schema.json"),
+        &format!("{integrity_schema_json}\n"),
     )?;
 
     println!(
@@ -357,91 +385,4 @@ fn render_mode_schema_md(schema: &dyn PzcModeSchema) -> String {
     }
 
     out
-}
-
-fn render_pzc_envelope_schema(schemas: &[&dyn PzcModeSchema]) -> Result<String, String> {
-    let known_modes: Vec<String> = schemas
-        .iter()
-        .flat_map(|s| {
-            s.supported_majors()
-                .iter()
-                .map(move |m| format!("{}/{m}", s.mode_id()))
-        })
-        .collect();
-    let easings: Vec<&str> = Ease::ALL_NAMED
-        .iter()
-        .filter_map(|e| e.as_name())
-        .collect();
-
-    let schema = serde_json::json!({
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "PhiZone Chart Format (pzc/1) Envelope Schema",
-        "description": "Auto-generated mode-extensible PZC/1 structural envelope. Mode-specific slots, actions, note types, and capabilities are validated against the active PzcModeSchema.",
-        "type": "object",
-        "required": ["format", "mode", "music", "assets", "timing", "nodes"],
-        "additionalProperties": false,
-        "properties": {
-            "format": { "const": PZC_FORMAT_VERSION },
-            "mode": {
-                "type": "string",
-                "pattern": "^[a-z][a-z0-9_-]*/[1-9][0-9]*$",
-                "examples": known_modes
-            },
-            "requires": {
-                "type": "array",
-                "items": {
-                    "type": "string",
-                    "pattern": "^[A-Za-z][A-Za-z0-9_-]*(\\.[A-Za-z][A-Za-z0-9_-]*)*$"
-                },
-                "uniqueItems": true
-            },
-            "modeConfig": {
-                "type": "object",
-                "description": "Optional mode-defined configuration object validated by the target mode schema."
-            },
-            "meta": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "title": { "type": "string" },
-                    "artist": { "type": "string" },
-                    "authors": { "type": "array", "items": { "type": "string" } },
-                    "level": { "type": "string" },
-                    "cover": { "$ref": "#/$defs/id" }
-                }
-            },
-            "stage": { "type": "object" },
-            "music": { "$ref": "#/$defs/id" },
-            "assets": { "type": "object" },
-            "timing": { "type": "object" },
-            "vars": { "type": "object" },
-            "scrolls": { "type": "object" },
-            "shapes": { "type": "object" },
-            "nodes": { "type": "array", "minItems": 1 },
-            "animators": { "type": "array" },
-            "events": { "type": "array" },
-            "rules": { "type": "object" }
-        },
-        "$defs": {
-            "id": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
-            "ease": {
-                "oneOf": [
-                    { "enum": easings },
-                    {
-                        "type": "array",
-                        "prefixItems": [
-                            { "type": "number", "minimum": 0, "maximum": 1 },
-                            { "type": "number" },
-                            { "type": "number", "minimum": 0, "maximum": 1 },
-                            { "type": "number" }
-                        ],
-                        "minItems": 4,
-                        "maxItems": 4
-                    }
-                ]
-            }
-        }
-    });
-
-    serde_json::to_string_pretty(&schema).map_err(|e| e.to_string())
 }

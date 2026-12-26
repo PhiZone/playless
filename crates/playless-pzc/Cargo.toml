@@ -7,11 +7,19 @@ rust-version.workspace = true
 repository.workspace = true
 description = "Mode-agnostic PhiZone Chart (PZC/1) AST, strict JSON parser/serializer, timeline, expression engine, 2D boolean geometry, and semantic compiler."
 
+[features]
+default = []
+schema = ["dep:schemars", "playless-package/schema"]
+
 [dependencies]
 playless-core.workspace = true
 playless-assets.workspace = true
 playless-package.workspace = true
 blake3.workspace = true
+schemars = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 zip.workspace = true
+
+[dev-dependencies]
+jsonschema.workspace = true

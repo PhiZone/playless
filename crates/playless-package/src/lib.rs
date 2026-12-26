@@ -69,6 +69,7 @@ impl std::fmt::Display for PackageError {
 impl std::error::Error for PackageError {}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PzpManifest {
     pub format: String,
@@ -84,6 +85,7 @@ fn default_revision() -> u32 {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PzpSongMeta {
     pub title: String,
@@ -98,6 +100,7 @@ pub struct PzpSongMeta {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PzpChartEntry {
     pub id: String,
@@ -125,6 +128,7 @@ pub struct PzpChartEntry {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PzpChartBudgets {
     pub node_count: usize,
@@ -143,6 +147,7 @@ pub struct PzpChartBudgets {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PzpIntegrity {
     pub algorithm: String,
@@ -870,6 +875,71 @@ fn collect_dir_strict(
     Ok(())
 }
 
+/// Generates the authoritative JSON Schema (Draft 2020-12) for `.pzp` `manifest.json` (`pzp/1`).
+#[cfg(feature = "schema")]
+pub fn pzp_manifest_v1_schema() -> serde_json::Value {
+    let mut root = serde_json::to_value(schemars::schema_for!(PzpManifest))
+        .expect("schemars PzpManifest schema serializes");
+    if let Some(obj) = root.as_object_mut() {
+        obj.insert(
+            "title".into(),
+            serde_json::json!("PhiZone Package Manifest (pzp/1)"),
+        );
+        obj.insert(
+            "description".into(),
+            serde_json::json!(
+                "Auto-generated Draft 2020-12 JSON Schema for `.pzp` package `manifest.json`."
+            ),
+        );
+        if let Some(props) = obj.get_mut("properties").and_then(|v| v.as_object_mut()) {
+            if let Some(fmt) = props.get_mut("format").and_then(|v| v.as_object_mut()) {
+                fmt.insert("const".into(), serde_json::json!(PZP_FORMAT_V1));
+            }
+            if let Some(id) = props.get_mut("id").and_then(|v| v.as_object_mut()) {
+                id.insert("minLength".into(), serde_json::json!(1));
+            }
+            if let Some(charts) = props.get_mut("charts").and_then(|v| v.as_object_mut()) {
+                charts.insert("minItems".into(), serde_json::json!(1));
+            }
+        }
+    }
+    root
+}
+
+/// Generates the authoritative JSON Schema (Draft 2020-12) for `.pzp` `integrity.json` (`blake3`).
+#[cfg(feature = "schema")]
+pub fn pzp_integrity_v1_schema() -> serde_json::Value {
+    let mut root = serde_json::to_value(schemars::schema_for!(PzpIntegrity))
+        .expect("schemars PzpIntegrity schema serializes");
+    if let Some(obj) = root.as_object_mut() {
+        obj.insert(
+            "title".into(),
+            serde_json::json!("PhiZone Package Integrity Manifest (pzp/1)"),
+        );
+        obj.insert(
+            "description".into(),
+            serde_json::json!(
+                "Auto-generated Draft 2020-12 JSON Schema for `.pzp` package `integrity.json` (BLAKE3 digests)."
+            ),
+        );
+        if let Some(props) = obj.get_mut("properties").and_then(|v| v.as_object_mut()) {
+            if let Some(alg) = props.get_mut("algorithm").and_then(|v| v.as_object_mut()) {
+                alg.insert("const".into(), serde_json::json!("blake3"));
+            }
+            for map_key in ["files", "charts"] {
+                if let Some(ap) = props
+                    .get_mut(map_key)
+                    .and_then(|v| v.get_mut("additionalProperties"))
+                    .and_then(|v| v.as_object_mut())
+                {
+                    ap.insert("pattern".into(), serde_json::json!("^[0-9a-f]{64}$"));
+                }
+            }
+        }
+    }
+    root
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -970,5 +1040,87 @@ mod tests {
             .unwrap();
         assert_eq!(inspect_image_header("ok.png", &png_bytes).unwrap(), [4, 4]);
         assert!(inspect_image_header("fake.JPG", &png_bytes).is_err());
+    }
+
+    #[cfg(feature = "schema")]
+    #[test]
+    fn pzp_manifest_and_integrity_schemas_validate_packages_and_reject_invalid() {
+        let manifest_schema_val = pzp_manifest_v1_schema();
+        let integrity_schema_val = pzp_integrity_v1_schema();
+
+        jsonschema::meta::validate(&manifest_schema_val)
+            .expect("manifest schema must conform to Draft 2020-12 meta-schema");
+        jsonschema::meta::validate(&integrity_schema_val)
+            .expect("integrity schema must conform to Draft 2020-12 meta-schema");
+
+        let manifest_validator = jsonschema::draft202012::new(&manifest_schema_val)
+            .expect("compile manifest validator");
+        let integrity_validator = jsonschema::draft202012::new(&integrity_schema_val)
+            .expect("compile integrity validator");
+
+        let mut b = PzpBuilder::new(
+            "schema.test",
+            PzpSongMeta {
+                title: "Schema Test".into(),
+                artist: "PhiZone".into(),
+                cover: None,
+                preview_audio: None,
+                preview_range_ns: None,
+            },
+        );
+        let audio = b"audio".to_vec();
+        b.add_file("assets/bgm.ogg", audio.clone()).unwrap();
+        let chart_json = r#"{"format":"pzc/1","mode":"phigros/1"}"#.to_string();
+        let hash = compute_chart_content_hash(&chart_json, [("bgm", "assets/bgm.ogg", audio.as_slice())]);
+        b.add_chart(
+            PzpChartEntry {
+                id: "in".into(),
+                mode: "phigros/1".into(),
+                format: PZC_FORMAT_V1.into(),
+                entry: "charts/in.pzc.json".into(),
+                level: Some("IN Lv.15".into()),
+                difficulty: Some(15.0),
+                authors: vec!["Author".into()],
+                cover: None,
+                preview_audio: None,
+                preview_range_ns: None,
+                mode_meta: None,
+                capabilities: vec![],
+                budgets: Some(PzpChartBudgets::default()),
+            },
+            chart_json,
+            hash,
+        )
+        .unwrap();
+        let pkg = b.build().unwrap();
+
+        let manifest_json = serde_json::to_value(&pkg.manifest).unwrap();
+        let integrity_json = serde_json::to_value(pkg.integrity.as_ref().unwrap()).unwrap();
+        assert!(
+            manifest_validator.is_valid(&manifest_json),
+            "valid manifest rejected: {:?}",
+            manifest_validator.validate(&manifest_json)
+        );
+        assert!(
+            integrity_validator.is_valid(&integrity_json),
+            "valid integrity rejected: {:?}",
+            integrity_validator.validate(&integrity_json)
+        );
+
+        // Negative cases
+        let bad_manifest = serde_json::json!({
+            "format": "pzp/99",
+            "id": "x",
+            "song": { "title": "T" },
+            "charts": []
+        });
+        assert!(!manifest_validator.is_valid(&bad_manifest));
+
+        let bad_integrity = serde_json::json!({
+            "algorithm": "sha256",
+            "files": { "a": "not-a-64-hex-hash" },
+            "charts": {}
+        });
+        assert!(!integrity_validator.is_valid(&bad_integrity));
     }
 }

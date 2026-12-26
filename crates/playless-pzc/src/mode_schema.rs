@@ -181,6 +181,11 @@ pub trait PzcModeSchema {
         &[]
     }
 
+    /// Whether this mode accepts an optional root `modeConfig` object.
+    fn accepts_mode_config(&self) -> bool {
+        !self.mode_config_fields().is_empty()
+    }
+
     /// Validates an optional root `modeConfig` JSON value.
     fn validate_mode_config(
         &self,
