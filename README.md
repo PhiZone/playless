@@ -86,9 +86,9 @@ cargo run --release -p playless-cli -- render-chart --chart chart.pzp --time-ms 
 cargo run --release -p playless-cli -- export-chart-video --chart chart.pzp --width 1920 --height 1080 --fps 60 --duration-secs 120 --out out.mp4
 ```
 
-### External Resource Packs & CJK Fonts
+### External Resource Packs & Shared Fonts
 
-To keep published crates compact and portable, `playless` does not embed full skin assets or large CJK font files at compile time. Hosts load external resource packs at runtime via `PhigrosResourcePack::from_zip_bytes` / `from_default_pack_dir` (or `PLAYLESS_DEFAULT_PACK`) and register optional CJK fallback fonts via `playless_assets::set_runtime_cjk_fallback_font` / `load_runtime_cjk_fonts_from_dir`. Standard default resource packs are distributed alongside releases.
+To keep published crates compact and portable, `playless` does not embed full skin assets or large CJK font files at compile time. Mode-specific default skins live under `assets/respacks/<mode>/` (loaded via `PhigrosResourcePack::from_zip_bytes` / `from_default_pack_dir` or `PLAYLESS_DEFAULT_PACK`) and mode-agnostic CJK fallback fonts live under `assets/fonts/` (loaded via `playless_assets::set_runtime_cjk_fallback_font` / `load_runtime_cjk_fonts_from_dir` or `PLAYLESS_FONTS_DIR`). Both archives are distributed independently alongside releases.
 
 ## License
 

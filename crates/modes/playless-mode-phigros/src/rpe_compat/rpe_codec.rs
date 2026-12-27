@@ -1059,16 +1059,47 @@ fn parse_extra_section(
         diagnostics.push("extra.json: invalid JSON ignored".to_string());
         return (Vec::new(), Vec::new());
     };
-    if let Some(bpm_val) = raw.bpm.as_ref().filter(|v| !v.is_null())
-        && (!raw.effects.is_empty() || !raw.videos.is_empty())
-        && !extra_bpm_matches_chart(bpm_val, chart_tempo)
-    {
-        diagnostics.push(
-            "extra.json: bpm table differs from chart BPMList; using chart timeline".to_string(),
-        );
-    }
+    let has_timed_items = !raw.effects.is_empty() || !raw.videos.is_empty();
+    let extra_timeline_owned = match parse_extra_bpm_changes(raw.bpm.as_ref()) {
+        ExtraBpmParse::Absent => None,
+        ExtraBpmParse::Invalid => {
+            if has_timed_items {
+                diagnostics.push(
+                    "extra.json: malformed bpm table ignored; using chart timeline".to_string(),
+                );
+            }
+            None
+        }
+        ExtraBpmParse::Valid(changes) => {
+            if tempo_changes_equivalent(&changes, chart_tempo) {
+                None
+            } else {
+                match TempoMap::new(&changes, playless_core::MusicTime::ZERO) {
+                    Ok(tm) => {
+                        if has_timed_items {
+                            diagnostics.push(
+                                "extra.json: bpm table differs from chart BPMList; using extra.json timeline"
+                                    .to_string(),
+                            );
+                        }
+                        Some(MusicalTimeline::new(tm, MeterMap::default(), Vec::new()))
+                    }
+                    Err(_) => {
+                        if has_timed_items {
+                            diagnostics.push(
+                                "extra.json: malformed bpm table ignored; using chart timeline"
+                                    .to_string(),
+                            );
+                        }
+                        None
+                    }
+                }
+            }
+        }
+    };
+    let active_timeline = extra_timeline_owned.as_ref().unwrap_or(timeline);
 
-    let videos = parse_extra_videos(&raw.videos, timeline, line_count, diagnostics);
+    let videos = parse_extra_videos(&raw.videos, active_timeline, line_count, diagnostics);
 
     let mut shader_map: HashMap<String, ShaderId> = HashMap::new();
     let mut out = Vec::new();
@@ -1093,13 +1124,13 @@ fn parse_extra_section(
         };
         let sb = triple_to_beat(ef.start);
         let eb = triple_to_beat(ef.end).max(sb);
-        let start_sec = timeline.tempo_map().beat_to_time(sb).as_secs_f64();
-        let end_sec = timeline.tempo_map().beat_to_time(eb).as_secs_f64();
+        let start_sec = active_timeline.tempo_map().beat_to_time(sb).as_secs_f64();
+        let end_sec = active_timeline.tempo_map().beat_to_time(eb).as_secs_f64();
         *max_time_sec = (*max_time_sec).max(end_sec);
 
         let mut vars = Vec::new();
         for (name, val) in ef.vars {
-            if let Some(parsed) = parse_extra_var(&name, &val, timeline, diagnostics) {
+            if let Some(parsed) = parse_extra_var(&name, &val, active_timeline, diagnostics) {
                 vars.push(parsed);
             }
         }
@@ -1184,42 +1215,91 @@ pub fn normalize_video_rel_path(raw: &str) -> Option<String> {
     }
 }
 
-fn extra_bpm_matches_chart(val: &Value, chart_tempo: &[TempoChange]) -> bool {
+/// Result of parsing `extra.json`'s `bpm` field (Phira `BpmForm`: single scalar or `[{"time", "bpm"}]`).
+pub(super) enum ExtraBpmParse {
+    Absent,
+    Valid(Vec<TempoChange>),
+    Invalid,
+}
+
+pub(super) fn parse_extra_bpm_changes(val: Option<&Value>) -> ExtraBpmParse {
+    let Some(val) = val.filter(|v| !v.is_null()) else {
+        return ExtraBpmParse::Absent;
+    };
     if let Some(single) = val.as_f64() {
-        return single.is_finite()
-            && single > 0.0
-            && chart_tempo
-                .first()
-                .is_some_and(|first| first.start_beat == Beat::ZERO)
-            && chart_tempo.iter().all(|tc| (tc.bpm - single).abs() < 1e-4);
+        return if single.is_finite() && single > 0.0 {
+            ExtraBpmParse::Valid(vec![TempoChange {
+                start_beat: Beat::ZERO,
+                bpm: single,
+            }])
+        } else {
+            ExtraBpmParse::Invalid
+        };
     }
     let Some(arr) = val.as_array() else {
-        return false;
+        return ExtraBpmParse::Invalid;
     };
-    let mut parsed: Vec<(Beat, f64)> = Vec::with_capacity(arr.len());
+    if arr.is_empty() {
+        return ExtraBpmParse::Absent;
+    }
+    let mut entries: Vec<(Beat, f64)> = Vec::with_capacity(arr.len());
     for item in arr {
         let Some(obj) = item.as_object() else {
-            return false;
+            return ExtraBpmParse::Invalid;
         };
-        let Some(time) = obj.get("time").and_then(parse_json_triple) else {
-            return false;
+        let Some(time) = obj
+            .get("time")
+            .or_else(|| obj.get("startTime"))
+            .and_then(parse_json_triple)
+        else {
+            return ExtraBpmParse::Invalid;
         };
         let Some(bpm) = obj.get("bpm").and_then(Value::as_f64) else {
-            return false;
+            return ExtraBpmParse::Invalid;
         };
         if time[2] == 0 || !bpm.is_finite() || bpm <= 0.0 {
-            return false;
+            return ExtraBpmParse::Invalid;
         }
-        parsed.push((triple_to_beat(time), bpm));
+        entries.push((triple_to_beat(time), bpm));
     }
-    if parsed.len() != chart_tempo.len() {
-        return false;
+    entries.sort_by_key(|a| a.0);
+    let mut deduped: Vec<TempoChange> = Vec::with_capacity(entries.len());
+    for (beat, bpm) in entries {
+        if let Some(last) = deduped.last_mut()
+            && last.start_beat == beat
+        {
+            last.bpm = bpm;
+        } else {
+            deduped.push(TempoChange {
+                start_beat: beat,
+                bpm,
+            });
+        }
     }
-    parsed.sort_by_key(|a| a.0);
-    parsed
-        .iter()
-        .zip(chart_tempo)
-        .all(|((b, bpm), tc)| *b == tc.start_beat && (*bpm - tc.bpm).abs() < 1e-4)
+    ExtraBpmParse::Valid(deduped)
+}
+
+fn coalesce_tempo_changes(changes: &[TempoChange]) -> Vec<TempoChange> {
+    let mut out: Vec<TempoChange> = Vec::with_capacity(changes.len());
+    for &tc in changes {
+        if let Some(last) = out.last()
+            && (last.bpm - tc.bpm).abs() < 1e-4
+        {
+            continue;
+        }
+        out.push(tc);
+    }
+    out
+}
+
+pub(super) fn tempo_changes_equivalent(a: &[TempoChange], b: &[TempoChange]) -> bool {
+    let na = coalesce_tempo_changes(a);
+    let nb = coalesce_tempo_changes(b);
+    na.len() == nb.len()
+        && na
+            .iter()
+            .zip(&nb)
+            .all(|(x, y)| x.start_beat == y.start_beat && (x.bpm - y.bpm).abs() < 1e-4)
 }
 
 fn parse_extra_videos(

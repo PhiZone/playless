@@ -154,7 +154,12 @@ mod pzc_web_impl {
         next_dynamic_font: u32,
         next_dynamic_shader: u32,
         next_dynamic_hitsound: u32,
+        free_dynamic_tex: Vec<DrawTextureId>,
+        free_dynamic_font: Vec<FontId>,
+        free_dynamic_shader: Vec<ShaderId>,
+        free_dynamic_hitsound: Vec<u32>,
         audio_context: Option<AudioContext>,
+        webaudio_latency_sec: f64,
         hitsound_buffers: HashMap<u32, web_sys::AudioBuffer>,
         scheduled_hitsounds: Vec<(f64, web_sys::AudioBufferSourceNode)>,
         hitsound_schedule_audio_cursor: Option<MusicTime>,
@@ -163,7 +168,27 @@ mod pzc_web_impl {
         hitsound_volume: f32,
         music_volume: f32,
         audio_active: bool,
+        external_audio_clock: bool,
+        music_buffer: Option<web_sys::AudioBuffer>,
+        music_source: Option<web_sys::AudioBufferSourceNode>,
+        music_gain: Option<web_sys::GainNode>,
+        music_start_ctx_sec: f64,
+        music_start_offset_sec: f64,
+        music_started_running: bool,
         _media_source: Option<web_sys::MediaElementAudioSourceNode>,
+    }
+
+    impl Drop for PlaylessPzcRuntime {
+        fn drop(&mut self) {
+            self.stop_music_source();
+            self.reset_hitsound_schedule();
+            if let Some(src) = self._media_source.take() {
+                let _ = src.disconnect();
+            }
+            if let Some(ctx) = self.audio_context.take() {
+                let _ = ctx.close();
+            }
+        }
     }
 
     #[wasm_bindgen]
@@ -227,7 +252,12 @@ mod pzc_web_impl {
                 next_dynamic_font: 400,
                 next_dynamic_shader: 400,
                 next_dynamic_hitsound: CUSTOM_HITSOUND_BASE + 512,
+                free_dynamic_tex: Vec::new(),
+                free_dynamic_font: Vec::new(),
+                free_dynamic_shader: Vec::new(),
+                free_dynamic_hitsound: Vec::new(),
                 audio_context,
+                webaudio_latency_sec: audio_latency_sec,
                 hitsound_buffers: HashMap::new(),
                 scheduled_hitsounds: Vec::new(),
                 hitsound_schedule_audio_cursor: None,
@@ -236,6 +266,13 @@ mod pzc_web_impl {
                 hitsound_volume: 1.0,
                 music_volume: 1.0,
                 audio_active: false,
+                external_audio_clock: false,
+                music_buffer: None,
+                music_source: None,
+                music_gain: None,
+                music_start_ctx_sec: 0.0,
+                music_start_offset_sec: 0.0,
+                music_started_running: false,
                 _media_source: None,
             };
             rt.rebuild_pack_hitsounds();
@@ -269,6 +306,7 @@ mod pzc_web_impl {
             cfg.render.skin = self.pack.skin_metrics();
             let new_mode =
                 PhigrosMode::from_json_str(chart_json, cfg).map_err(|e| JsValue::from_str(&e.0))?;
+            self.release_mode_dynamic_assets();
             self.replace_session_mode(new_mode);
             self.bundle_audio = None;
             self.render_at(0.0)?;
@@ -299,6 +337,8 @@ mod pzc_web_impl {
             cfg.render.skin = self.pack.skin_metrics();
             let mut new_mode = PhigrosMode::from_bundle(&bundle, cfg)
                 .map_err(|e| JsValue::from_str(&e.0))?;
+
+            self.release_mode_dynamic_assets();
 
             let load_report = {
                 let mut sink = WebRespackSink {
@@ -342,6 +382,225 @@ mod pzc_web_impl {
             Ok(self.pack_name.clone())
         }
 
+        /// Registers a runtime CJK fallback font face and refreshes only the font atlas
+        /// without cloning textures or re-decoding hitsounds.
+        pub fn register_cjk_fallback_font(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
+            let owned = bytes.to_vec();
+            playless_assets::FontMetrics::from_font_bytes(std::slice::from_ref(&owned))
+                .map_err(|e| JsValue::from_str(&format!("invalid CJK font bytes: {e}")))?;
+            let prev_cjk = playless_assets::runtime_cjk_fallback_font();
+            playless_assets::set_runtime_cjk_fallback_font(owned.clone());
+
+            // Rebuild the pack font stack cleanly so an older CJK face is replaced rather than kept.
+            let mut base_faces: Vec<Vec<u8>> = self
+                .pack
+                .fonts
+                .ttf_faces
+                .iter()
+                .filter(|f| prev_cjk.as_ref().is_none_or(|old| *f != old))
+                .cloned()
+                .collect();
+            if base_faces.is_empty() {
+                base_faces.push(playless_assets::DEFAULT_FONT_TTF.to_vec());
+            }
+            base_faces.push(owned.clone());
+            self.pack.fonts.ttf_faces = base_faces.clone();
+
+            self.renderer
+                .register_truetype_font(
+                    &self.device,
+                    &self.queue,
+                    playless_render::FontId::DEFAULT,
+                    base_faces,
+                )
+                .map_err(|e| JsValue::from_str(&e))?;
+
+            if !self.session.is_playing() {
+                self.render_current()?;
+            }
+            Ok(())
+        }
+
+        /// Decodes any `symphonia`-supported audio track into a WebAudio PCM `AudioBuffer`
+        /// for deterministic playback independent of browser media element codec quirks.
+        /// Returns decoded duration in milliseconds.
+        pub fn load_music_bytes(
+            &mut self,
+            bytes: &[u8],
+            extension_hint: Option<String>,
+        ) -> Result<f64, JsValue> {
+            self.stop_music_source();
+            let buf = self
+                .decode_webaudio_buffer_result(bytes, extension_hint.as_deref())
+                .map_err(|e| JsValue::from_str(&e))?;
+            let duration_ms = buf.duration() * 1000.0;
+            self.music_buffer = Some(buf);
+            self.set_duration_ms(duration_ms);
+            if self.session.is_playing() && !self.external_audio_clock {
+                let raw_sec = self.raw_media_time_sec();
+                self.start_music_source_at(raw_sec);
+            }
+            Ok(duration_ms)
+        }
+
+        /// Stops and releases the decoded PCM music track.
+        pub fn unload_music(&mut self) {
+            self.stop_music_source();
+            self.music_buffer = None;
+            self.audio_active = false;
+        }
+
+        /// Switches whether an external host owns audio output and supplies playback timestamps.
+        pub fn set_external_audio_clock(&mut self, external: bool) {
+            if self.external_audio_clock == external {
+                return;
+            }
+            self.external_audio_clock = external;
+            let mut cal = self.session.calibration();
+            cal.audio_latency = if external {
+                RealDuration::ZERO
+            } else {
+                RealDuration::from_secs_f64(self.webaudio_latency_sec)
+            };
+            self.session.set_calibration(cal);
+
+            if external {
+                self.stop_music_source();
+                self.reset_hitsound_schedule();
+            } else if self.session.is_playing() && self.music_buffer.is_some() {
+                let raw_sec = self.raw_media_time_sec();
+                self.start_music_source_at(raw_sec);
+            }
+        }
+
+        /// Registers pre-decoded RGBA8 pixels directly as a chart image texture without image decoding.
+        pub fn register_rgba_texture(
+            &mut self,
+            asset_id: &str,
+            width: u32,
+            height: u32,
+            rgba_bytes: &[u8],
+        ) -> Result<(), JsValue> {
+            let expected = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| JsValue::from_str("invalid RGBA texture dimensions"))?;
+            if rgba_bytes.len() != expected || width == 0 || height == 0 {
+                return Err(JsValue::from_str(&format!(
+                    "RGBA byte length mismatch: expected {expected} bytes for {width}x{height}, got {}",
+                    rgba_bytes.len()
+                )));
+            }
+            let tex = TextureData {
+                width,
+                height,
+                rgba: rgba_bytes.to_vec(),
+            };
+            let tid = self
+                .session
+                .mode()
+                .config
+                .render
+                .assets
+                .images
+                .get(asset_id)
+                .map(|&(id, _)| id)
+                .unwrap_or_else(|| self.alloc_dynamic_tex());
+            self.renderer
+                .register_texture(&self.device, &self.queue, TextureId(tid.0), &tex);
+            self.session
+                .mode_mut()
+                .asset_bindings_mut()
+                .images
+                .insert(asset_id.to_string(), (tid, [width, height]));
+            if !self.session.is_playing() {
+                self.render_current()?;
+            }
+            Ok(())
+        }
+
+        /// Unregisters a previously registered dynamic asset and frees its GPU or audio resources.
+        pub fn unregister_asset(&mut self, asset_id: &str, kind: &str) -> Result<bool, JsValue> {
+            let removed = match kind {
+                "image" => {
+                    if let Some((tid, _)) = self
+                        .session
+                        .mode_mut()
+                        .asset_bindings_mut()
+                        .images
+                        .remove(asset_id)
+                    {
+                        self.renderer.unregister_texture(TextureId(tid.0));
+                        if tid.0 >= 4000 && tid.0 < 10_000 {
+                            self.free_dynamic_tex.push(tid);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+                "font" => {
+                    let bindings = self.session.mode_mut().asset_bindings_mut();
+                    bindings.font_metrics.remove(asset_id);
+                    if let Some(fid) = bindings.fonts.remove(asset_id) {
+                        self.renderer
+                            .unregister_font(playless_render::FontId(fid.0));
+                        if fid.0 >= 400 {
+                            self.free_dynamic_font.push(fid);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+                "shader" => {
+                    if let Some(sid) = self
+                        .session
+                        .mode_mut()
+                        .asset_bindings_mut()
+                        .shaders
+                        .remove(asset_id)
+                    {
+                        self.renderer
+                            .unregister_shader(playless_render::ShaderId(sid.0));
+                        if sid.0 >= 400 {
+                            self.free_dynamic_shader.push(sid);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+                "audio" => {
+                    if let Some(slot) = self
+                        .session
+                        .mode_mut()
+                        .judge
+                        .custom_hitsound_slots
+                        .remove(asset_id)
+                    {
+                        self.hitsound_buffers.remove(&slot);
+                        if slot >= CUSTOM_HITSOUND_BASE + 512 {
+                            self.free_dynamic_hitsound.push(slot);
+                        }
+                        self.reset_hitsound_schedule();
+                        true
+                    } else {
+                        false
+                    }
+                }
+                other => {
+                    return Err(JsValue::from_str(&format!(
+                        "unsupported asset kind `{other}`"
+                    )));
+                }
+            };
+            if removed && !self.session.is_playing() {
+                self.render_current()?;
+            }
+            Ok(removed)
+        }
+
         /// Resets the resource pack to the procedural minimal fallback.
         pub fn reset_respack_minimal(&mut self) -> Result<String, JsValue> {
             let pack = PhigrosResourcePack::minimal_fallback();
@@ -372,11 +631,7 @@ mod pzc_web_impl {
                         .images
                         .get(asset_id)
                         .map(|&(id, _)| id)
-                        .unwrap_or_else(|| {
-                            let id = DrawTextureId(self.next_dynamic_tex);
-                            self.next_dynamic_tex += 1;
-                            id
-                        });
+                        .unwrap_or_else(|| self.alloc_dynamic_tex());
                     self.renderer
                         .register_texture(&self.device, &self.queue, TextureId(tid.0), &tex);
                     self.session
@@ -395,11 +650,7 @@ mod pzc_web_impl {
                         .fonts
                         .get(asset_id)
                         .copied()
-                        .unwrap_or_else(|| {
-                            let id = FontId(self.next_dynamic_font);
-                            self.next_dynamic_font += 1;
-                            id
-                        });
+                        .unwrap_or_else(|| self.alloc_dynamic_font());
                     self.renderer
                         .register_truetype_font(
                             &self.device,
@@ -428,11 +679,7 @@ mod pzc_web_impl {
                         .shaders
                         .get(asset_id)
                         .copied()
-                        .unwrap_or_else(|| {
-                            let id = ShaderId(self.next_dynamic_shader);
-                            self.next_dynamic_shader += 1;
-                            id
-                        });
+                        .unwrap_or_else(|| self.alloc_dynamic_shader());
                     self.renderer
                         .register_post_fx_shader(&self.device, playless_render::ShaderId(sid.0), wgsl)
                         .map_err(|e| JsValue::from_str(&e))?;
@@ -453,11 +700,7 @@ mod pzc_web_impl {
                         .custom_hitsound_slots
                         .get(asset_id)
                         .copied()
-                        .unwrap_or_else(|| {
-                            let id = self.next_dynamic_hitsound;
-                            self.next_dynamic_hitsound += 1;
-                            id
-                        });
+                        .unwrap_or_else(|| self.alloc_dynamic_hitsound());
                     self.hitsound_buffers.insert(slot, buf);
                     self.session
                         .mode_mut()
@@ -577,26 +820,46 @@ mod pzc_web_impl {
         }
 
         pub fn play(&mut self) {
+            if self.session.is_playing() {
+                return;
+            }
             self.session.play();
+            if !self.external_audio_clock && self.music_buffer.is_some() {
+                let raw_sec = self.raw_media_time_sec();
+                self.start_music_source_at(raw_sec);
+            }
         }
 
         pub fn pause(&mut self) {
             self.session.pause();
+            self.stop_music_source();
             self.reset_hitsound_schedule();
         }
 
         pub fn seek_ms(&mut self, ms: f64) -> Result<(), JsValue> {
+            if !ms.is_finite() {
+                return Err(JsValue::from_str("seek target must be finite"));
+            }
             let target = MusicTime::from_secs_f64(ms / 1000.0);
             let vp = self.viewport();
             self.session.seek_with_viewport(target, vp);
             self.reset_hitsound_schedule();
+            if self.session.is_playing() && !self.external_audio_clock && self.music_buffer.is_some() {
+                self.start_music_source_at(ms / 1000.0);
+            }
             self.render_current()
         }
 
         pub fn set_rate(&mut self, rate: f64) {
             if rate.is_finite() && rate > 0.0 {
+                let current_sec = self
+                    .current_music_source_sec()
+                    .unwrap_or_else(|| self.raw_media_time_sec());
                 self.session.set_rate(rate.clamp(0.1, 4.0));
                 self.reset_hitsound_schedule();
+                if self.session.is_playing() && !self.external_audio_clock && self.music_buffer.is_some() {
+                    self.start_music_source_at(current_sec);
+                }
             }
         }
 
@@ -689,6 +952,9 @@ mod pzc_web_impl {
                 let clamped = volume.clamp(0.0, 2.0);
                 self.music_volume = clamped;
                 self.session.set_music_volume(clamped);
+                if let Some(gain) = &self.music_gain {
+                    gain.gain().set_value(clamped);
+                }
             }
         }
 
@@ -727,12 +993,18 @@ mod pzc_web_impl {
             media_ms: Option<f64>,
         ) -> Result<String, JsValue> {
             let now = HostTime::from_secs_f64(host_ms / 1000.0);
-            if let Some(ms) = media_ms {
+            let effective_media_ms = if self.external_audio_clock {
+                media_ms
+            } else {
+                media_ms.or_else(|| self.current_music_source_sec().map(|s| s * 1000.0))
+            };
+            if let Some(ms) = effective_media_ms {
                 self.session
                     .clock_mut()
                     .sync_media_time(now, MusicTime::from_secs_f64(ms / 1000.0));
             }
-            if let Some((start_ms, end_ms)) = self.loop_range_ms
+            if !self.external_audio_clock
+                && let Some((start_ms, end_ms)) = self.loop_range_ms
                 && self.session.is_playing()
                 && self.session.render_time().as_secs_f64() * 1000.0 >= end_ms
             {
@@ -740,12 +1012,17 @@ mod pzc_web_impl {
                 self.session
                     .seek_with_viewport(MusicTime::from_secs_f64(start_ms / 1000.0), vp);
                 self.reset_hitsound_schedule();
+                if self.music_buffer.is_some() {
+                    self.start_music_source_at(start_ms / 1000.0);
+                }
             }
 
             let vp = self.viewport();
             let inputs = std::mem::take(&mut self.pending_inputs);
             let out = self.session.tick(now, &inputs, vp);
-            self.schedule_autoplay_hitsounds(out.snapshot.audio_time, out.snapshot.playback_rate);
+            if !self.external_audio_clock {
+                self.schedule_autoplay_hitsounds(out.snapshot.audio_time, out.snapshot.playback_rate);
+            }
             self.submit_packet_with_overlay(self.session.render_time(), vp)?;
             Ok(self.telemetry_json())
         }
@@ -809,8 +1086,84 @@ mod pzc_web_impl {
             }
         }
 
-        fn replace_session_mode(&mut self, new_mode: PhigrosMode) {
+        fn alloc_dynamic_tex(&mut self) -> DrawTextureId {
+            if let Some(id) = self.free_dynamic_tex.pop() {
+                return id;
+            }
+            let id = DrawTextureId(self.next_dynamic_tex);
+            self.next_dynamic_tex = self.next_dynamic_tex.saturating_add(1);
+            id
+        }
+
+        fn alloc_dynamic_font(&mut self) -> FontId {
+            if let Some(id) = self.free_dynamic_font.pop() {
+                return id;
+            }
+            let id = FontId(self.next_dynamic_font);
+            self.next_dynamic_font = self.next_dynamic_font.saturating_add(1);
+            id
+        }
+
+        fn alloc_dynamic_shader(&mut self) -> ShaderId {
+            if let Some(id) = self.free_dynamic_shader.pop() {
+                return id;
+            }
+            let id = ShaderId(self.next_dynamic_shader);
+            self.next_dynamic_shader = self.next_dynamic_shader.saturating_add(1);
+            id
+        }
+
+        fn alloc_dynamic_hitsound(&mut self) -> u32 {
+            if let Some(id) = self.free_dynamic_hitsound.pop() {
+                return id;
+            }
+            let id = self.next_dynamic_hitsound;
+            self.next_dynamic_hitsound = self.next_dynamic_hitsound.saturating_add(1);
+            id
+        }
+
+        fn raw_media_time_sec(&self) -> f64 {
+            let rate = self.session.rate().clamp(0.1, 4.0);
+            let cal = self.session.calibration();
+            let offset_ns = cal.render_time_at_rate(MusicTime::ZERO, rate).as_nanos();
+            let render_ns = self.session.render_time().as_nanos();
+            (render_ns.saturating_sub(offset_ns)) as f64 * 1e-9
+        }
+
+        fn release_mode_dynamic_assets(&mut self) {
+            self.unload_music();
             self.reset_hitsound_schedule();
+            self.loop_range_ms = None;
+
+            let bindings = &self.session.mode().config.render.assets;
+            let tex_ids: Vec<DrawTextureId> = bindings.images.values().map(|&(id, _)| id).collect();
+            let font_ids: Vec<FontId> = bindings.fonts.values().copied().collect();
+            let shader_ids: Vec<ShaderId> = bindings.shaders.values().copied().collect();
+            for tid in tex_ids {
+                self.renderer.unregister_texture(TextureId(tid.0));
+            }
+            for fid in font_ids {
+                self.renderer.unregister_font(playless_render::FontId(fid.0));
+            }
+            for sid in shader_ids {
+                self.renderer.unregister_shader(playless_render::ShaderId(sid.0));
+            }
+            self.hitsound_buffers
+                .retain(|&slot, _| slot < CUSTOM_HITSOUND_BASE);
+            self.free_dynamic_tex.clear();
+            self.free_dynamic_font.clear();
+            self.free_dynamic_shader.clear();
+            self.free_dynamic_hitsound.clear();
+            self.next_dynamic_tex = 4000;
+            self.next_dynamic_font = 400;
+            self.next_dynamic_shader = 400;
+            self.next_dynamic_hitsound = CUSTOM_HITSOUND_BASE + 512;
+        }
+
+        fn replace_session_mode(&mut self, new_mode: PhigrosMode) {
+            self.stop_music_source();
+            self.reset_hitsound_schedule();
+            self.loop_range_ms = None;
             let rate = self.session.rate();
             self.session.replace_mode(new_mode);
             self.session.set_rate(rate);
@@ -921,21 +1274,26 @@ mod pzc_web_impl {
             (base + output).clamp(0.0, 0.5)
         }
 
-        fn decode_webaudio_buffer(
+        fn decode_webaudio_buffer_result(
             &self,
             bytes: &[u8],
             ext: Option<&str>,
-        ) -> Option<web_sys::AudioBuffer> {
-            let context = self.audio_context.as_ref()?;
-            let pcm = decode_bytes(bytes.to_vec(), ext, None).ok()?;
+        ) -> Result<web_sys::AudioBuffer, String> {
+            let context = self
+                .audio_context
+                .as_ref()
+                .ok_or_else(|| "WebAudio AudioContext is unavailable".to_string())?;
+            let target_rate = context.sample_rate().round().clamp(8000.0, 192000.0) as u32;
+            let pcm = decode_bytes(bytes.to_vec(), ext, Some(target_rate))
+                .map_err(|e| format!("audio decode failed: {e}"))?;
             let channels = pcm.channels.max(1) as u32;
             let frames = pcm.frame_count() as u32;
             if frames == 0 {
-                return None;
+                return Err("decoded audio buffer is empty".to_string());
             }
             let buf = context
                 .create_buffer(channels, frames, pcm.sample_rate as f32)
-                .ok()?;
+                .map_err(|_| "failed to allocate WebAudio AudioBuffer".to_string())?;
             let ch = channels as usize;
             let mut channel_data = vec![0.0_f32; frames as usize];
             for c in 0..ch {
@@ -944,7 +1302,15 @@ mod pzc_web_impl {
                 }
                 let _ = buf.copy_to_channel(&channel_data, c as i32);
             }
-            Some(buf)
+            Ok(buf)
+        }
+
+        fn decode_webaudio_buffer(
+            &self,
+            bytes: &[u8],
+            ext: Option<&str>,
+        ) -> Option<web_sys::AudioBuffer> {
+            self.decode_webaudio_buffer_result(bytes, ext).ok()
         }
 
         fn rebuild_pack_hitsounds(&mut self) {
@@ -961,6 +1327,92 @@ mod pzc_web_impl {
                     self.hitsound_buffers.insert(slot, buf);
                 }
             }
+        }
+
+        fn stop_music_source(&mut self) {
+            if let Some(src) = self.music_source.take() {
+                let node: &web_sys::AudioScheduledSourceNode = src.as_ref();
+                let _ = node.stop();
+                let _ = src.disconnect();
+            }
+            if let Some(gain) = self.music_gain.take() {
+                let _ = gain.disconnect();
+            }
+            self.music_started_running = false;
+        }
+
+        fn start_music_source_at(&mut self, offset_sec: f64) {
+            self.stop_music_source();
+            if !offset_sec.is_finite() {
+                return;
+            }
+            let (Some(context), Some(buffer)) =
+                (self.audio_context.as_ref(), self.music_buffer.as_ref())
+            else {
+                return;
+            };
+            let _ = context.resume();
+            let duration = buffer.duration();
+            if offset_sec >= duration {
+                return;
+            }
+            let Ok(source) = context.create_buffer_source() else {
+                return;
+            };
+            let Ok(gain) = context.create_gain() else {
+                return;
+            };
+            source.set_buffer(Some(buffer));
+            let rate = self.session.rate().clamp(0.1, 4.0);
+            source.playback_rate().set_value(rate as f32);
+            gain.gain().set_value(self.music_volume.clamp(0.0, 2.0));
+            if source.connect_with_audio_node(&gain).is_err()
+                || gain.connect_with_audio_node(&context.destination()).is_err()
+            {
+                let _ = source.disconnect();
+                let _ = gain.disconnect();
+                return;
+            }
+            let ctx_now = context.current_time();
+            let clamped_offset = offset_sec.max(0.0);
+            let delay_sec = if offset_sec < 0.0 {
+                (-offset_sec) / rate
+            } else {
+                0.0
+            };
+            let start_res = source.start_with_when_and_grain_offset(
+                ctx_now + delay_sec,
+                clamped_offset,
+            );
+            if start_res.is_ok() {
+                self.music_start_ctx_sec = ctx_now + delay_sec;
+                self.music_start_offset_sec = clamped_offset;
+                self.music_started_running =
+                    context.state() == web_sys::AudioContextState::Running;
+                self.music_source = Some(source);
+                self.music_gain = Some(gain);
+                self.audio_active = true;
+            } else {
+                let _ = source.disconnect();
+                let _ = gain.disconnect();
+            }
+        }
+
+        fn current_music_source_sec(&self) -> Option<f64> {
+            if !self.session.is_playing() || self.music_source.is_none() {
+                return None;
+            }
+            let context = self.audio_context.as_ref()?;
+            if context.state() != web_sys::AudioContextState::Running {
+                return None;
+            }
+            let ctx_now = context.current_time();
+            if !self.music_started_running && ctx_now == 0.0 {
+                return None;
+            }
+            let elapsed = ctx_now - self.music_start_ctx_sec;
+            let rate = self.session.rate().clamp(0.1, 4.0);
+            Some(self.music_start_offset_sec + elapsed * rate)
         }
 
         fn reset_hitsound_schedule(&mut self) {

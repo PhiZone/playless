@@ -737,7 +737,6 @@ mod tests {
             .join("..")
             .join("..")
             .join("assets")
-            .join("default_pack")
             .join("fonts");
         load_runtime_cjk_fonts_from_dir(&dir) >= 1
     }

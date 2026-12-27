@@ -43,6 +43,7 @@ features = [
     "HtmlMediaElement",
     "HtmlVideoElement",
     "AudioContext",
+    "AudioContextState",
     "AudioBuffer",
     "AudioBufferSourceNode",
     "AudioScheduledSourceNode",

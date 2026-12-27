@@ -321,8 +321,8 @@ impl PhigrosResourcePack {
         }
     }
 
-    /// Loads an external default pack directory (matching `assets/default_pack` layout) and
-    /// registers any bundled CJK fallback fonts into `playless-assets`.
+    /// Loads an external default pack directory (matching `assets/respacks/phigros` layout) and
+    /// registers any sibling or shared CJK fallback fonts into `playless-assets`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn from_default_pack_dir(dir: &Path) -> Result<Self, ModeError> {
         let read_tex = |rel: &str| -> Result<TextureData, ModeError> {
@@ -381,11 +381,25 @@ impl PhigrosResourcePack {
             std::fs::read(dir.join(rel)).unwrap_or_else(|_| minimal_click_wav(freq))
         };
 
-        let fonts_dir = dir.join("fonts");
-        let _ = playless_assets::load_runtime_cjk_fonts_from_dir(&fonts_dir);
+        let mut font_dirs = vec![dir.join("fonts")];
+        if let Some(shared_fonts) = dir.parent().and_then(|p| p.parent()).map(|p| p.join("fonts")) {
+            font_dirs.push(shared_fonts);
+        }
+        if let Ok(env_fonts) = std::env::var("PLAYLESS_FONTS_DIR")
+            && !env_fonts.trim().is_empty()
+        {
+            font_dirs.insert(0, std::path::PathBuf::from(env_fonts));
+        }
+        for fonts_dir in &font_dirs {
+            if playless_assets::load_runtime_cjk_fonts_from_dir(fonts_dir) > 0 {
+                break;
+            }
+        }
 
-        let outfit = std::fs::read(fonts_dir.join("Outfit.ttf"))
-            .unwrap_or_else(|_| Self::OUTFIT_TTF.to_vec());
+        let outfit = font_dirs
+            .iter()
+            .find_map(|d| std::fs::read(d.join("Outfit.ttf")).ok())
+            .unwrap_or_else(|| Self::OUTFIT_TTF.to_vec());
         let mut ttf_faces = vec![outfit.clone()];
         let mut named_ttf_fonts = vec![("Outfit".to_string(), outfit)];
         if let Some(cjk) = runtime_cjk_fallback_font() {
@@ -418,7 +432,7 @@ impl PhigrosResourcePack {
     }
 
     /// Loads the default resource pack from `PLAYLESS_DEFAULT_PACK` (if set) or an external
-    /// `assets/default_pack` directory on native targets, falling back cleanly to
+    /// `assets/respacks/phigros` directory on native targets, falling back cleanly to
     /// [`Self::minimal_fallback`] when no external pack is present (and on `wasm32`).
     pub fn default_pack() -> Result<Self, ModeError> {
         #[cfg(not(target_arch = "wasm32"))]
@@ -435,14 +449,15 @@ impl PhigrosResourcePack {
                     return Self::from_default_pack_dir(p);
                 }
             }
+            let manifest_assets = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("..")
+                .join("assets");
             for candidate in [
+                std::path::PathBuf::from("assets/respacks/phigros"),
+                manifest_assets.join("respacks").join("phigros"),
                 std::path::PathBuf::from("assets/default_pack"),
-                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("..")
-                    .join("..")
-                    .join("..")
-                    .join("assets")
-                    .join("default_pack"),
             ] {
                 if candidate.join("line.png").is_file() {
                     return Self::from_default_pack_dir(&candidate);
@@ -533,10 +548,109 @@ impl PhigrosResourcePack {
             }
         }
 
+        if archive.read_bytes("line.png").is_some()
+            && archive.read_bytes("notes/Tap.png").is_some()
+        {
+            return Self::load_default_layout_archive(archive);
+        }
+
         Err(ModeError(
-            "resource pack archive does not contain a valid PhiZone `_META.json` or Phira `info.yml`"
+            "resource pack archive does not contain a valid PhiZone `_META.json`, Phira `info.yml`, or default pack layout"
                 .to_string(),
         ))
+    }
+
+    fn load_default_layout_archive(archive: &AssetArchive) -> Result<Self, ModeError> {
+        let read_tex = |rel: &str| -> Result<TextureData, ModeError> {
+            let bytes = archive
+                .read_bytes(rel)
+                .ok_or_else(|| ModeError(format!("missing default pack asset `{rel}`")))?;
+            TextureData::from_image_bytes(bytes).map_err(|e| ModeError(e.0))
+        };
+
+        let mut textures = HashMap::new();
+        for (slot, rel) in [
+            (PhigrosTextureSlots::LINE, "line.png"),
+            (PhigrosTextureSlots::TAP, "notes/Tap.png"),
+            (PhigrosTextureSlots::TAP_HL, "notes/TapHL.png"),
+            (PhigrosTextureSlots::DRAG, "notes/Drag.png"),
+            (PhigrosTextureSlots::DRAG_HL, "notes/DragHL.png"),
+            (PhigrosTextureSlots::FLICK, "notes/Flick.png"),
+            (PhigrosTextureSlots::FLICK_HL, "notes/FlickHL.png"),
+            (PhigrosTextureSlots::HOLD_HEAD, "notes/HoldHead.png"),
+            (PhigrosTextureSlots::HOLD_HEAD_HL, "notes/HoldHeadHL.png"),
+            (PhigrosTextureSlots::HOLD_BODY, "notes/HoldBody.png"),
+            (PhigrosTextureSlots::HOLD_BODY_HL, "notes/HoldBodyHL.png"),
+            (PhigrosTextureSlots::HOLD_TAIL, "notes/HoldTail.png"),
+            (PhigrosTextureSlots::HOLD_TAIL_HL, "notes/HoldTailHL.png"),
+            (PhigrosTextureSlots::HIT_EFFECTS, "HitEffects.png"),
+        ] {
+            textures.insert(slot, read_tex(rel)?);
+        }
+
+        let mut ending_grades = HashMap::new();
+        for name in ["Phi", "V-FC", "V", "S", "A", "B", "C", "F"] {
+            if let Some(bytes) = archive.read_bytes(&format!("ending/{name}.png"))
+                && let Ok(tex) = TextureData::from_image_bytes(bytes)
+            {
+                ending_grades.insert(name.to_lowercase(), tex);
+            }
+        }
+
+        let mut ending_music = Vec::new();
+        for i in 0..5u8 {
+            let filename = format!("LevelOver{i}.ogg");
+            if let Some(bytes) = archive.read_bytes(&format!("ending/{filename}")) {
+                ending_music.push(EndingMusicAsset {
+                    level_type: i,
+                    beats: 64.,
+                    bpm: 140.,
+                    filename,
+                    bytes: bytes.to_vec(),
+                });
+            }
+        }
+
+        let read_sound = |rel: &str, freq: f32| -> Vec<u8> {
+            archive
+                .read_bytes(rel)
+                .map(|b| b.to_vec())
+                .unwrap_or_else(|| minimal_click_wav(freq))
+        };
+
+        let outfit = archive
+            .read_bytes("fonts/Outfit.ttf")
+            .map(|b| b.to_vec())
+            .unwrap_or_else(|| Self::OUTFIT_TTF.to_vec());
+        let mut ttf_faces = vec![outfit.clone()];
+        let mut named_ttf_fonts = vec![("Outfit".to_string(), outfit)];
+        if let Some(cjk) = runtime_cjk_fallback_font() {
+            ttf_faces.push(cjk.clone());
+            named_ttf_fonts.push(("NotoSansSC".to_string(), cjk));
+        }
+
+        Ok(Self {
+            meta: ResourcePackMeta {
+                name: "Default".to_string(),
+                author: "PhiZone/player".to_string(),
+                description: "Default PhiZone Player resource pack".to_string(),
+                thumbnail: None,
+            },
+            textures,
+            hitsounds: PhigrosHitsounds {
+                tap: ("Tap.wav".to_string(), read_sound("hitsounds/Tap.wav", 1200.0)),
+                drag: ("Drag.wav".to_string(), read_sound("hitsounds/Drag.wav", 1800.0)),
+                flick: ("Flick.wav".to_string(), read_sound("hitsounds/Flick.wav", 2400.0)),
+            },
+            hit_effects: HitEffectsConfig::default(),
+            hold_options: HoldSkinOptions::default(),
+            fonts: PhigrosFontAssets {
+                ttf_faces,
+                named_ttf_fonts,
+            },
+            ending_grades,
+            ending_music,
+        })
     }
 
     pub fn skin_metrics(&self) -> PhigrosSkinMetrics {
@@ -1124,6 +1238,40 @@ mod tests {
         assert!(pack.hitsounds.drag.1.starts_with(b"RIFF"));
         assert!(pack.hitsounds.flick.1.starts_with(b"RIFF"));
         assert!(!pack.fonts.ttf_faces.is_empty());
+    }
+
+    #[test]
+    fn default_layout_zip_archive_loads_via_from_zip_bytes() {
+        let mut zip_buf = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut zip_buf);
+            let opts = SimpleFileOptions::default();
+            let png = encode_solid_png(8, 8, [255, 255, 255, 255]);
+            for rel in [
+                "line.png",
+                "notes/Tap.png",
+                "notes/TapHL.png",
+                "notes/Drag.png",
+                "notes/DragHL.png",
+                "notes/Flick.png",
+                "notes/FlickHL.png",
+                "notes/HoldHead.png",
+                "notes/HoldHeadHL.png",
+                "notes/HoldBody.png",
+                "notes/HoldBodyHL.png",
+                "notes/HoldTail.png",
+                "notes/HoldTailHL.png",
+                "HitEffects.png",
+            ] {
+                writer.start_file(rel, opts).unwrap();
+                writer.write_all(&png).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let pack = PhigrosResourcePack::from_zip_bytes(zip_buf.get_ref())
+            .expect("default layout zip must load");
+        assert_eq!(pack.textures.len(), 14);
+        assert!(pack.hitsounds.tap.1.starts_with(b"RIFF"));
     }
 
     #[test]

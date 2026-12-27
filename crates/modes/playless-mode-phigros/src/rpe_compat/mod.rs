@@ -2966,19 +2966,21 @@ mod tests {
 
         let v0 = &parsed.videos[0];
         assert_eq!(v0.path, "movies/intro.mp4");
-        assert!((v0.start_sec - 1.0).abs() < 1e-6);
+        // extra.json specifies `"bpm": 140`, so beat 2 resolves to 2 * 60 / 140 = 6/7 s.
+        let expected_beat2_sec = 2.0 * 60.0 / 140.0;
+        assert!((v0.start_sec - expected_beat2_sec).abs() < 1e-6);
         assert_eq!(v0.scale, VideoScaleMode::CropCenter);
         assert!((v0.z_index - 1.0).abs() < 1e-6);
-        assert!((v0.alpha.eval_at(1.0) - 1.0).abs() < 1e-6);
-        assert!((v0.dim.eval_at(1.0) - 0.0).abs() < 1e-6);
+        assert!((v0.alpha.eval_at(expected_beat2_sec) - 1.0).abs() < 1e-6);
+        assert!((v0.dim.eval_at(expected_beat2_sec) - 0.0).abs() < 1e-6);
         assert!(v0.attach.is_none());
 
         let v1 = &parsed.videos[1];
         assert_eq!(v1.path, "pv.mp4");
         assert_eq!(v1.scale, VideoScaleMode::Inside);
         assert!((v1.z_index - 3.5).abs() < 1e-6);
-        assert!((v1.alpha.eval_at(0.5) - 0.5).abs() < 1e-6);
-        assert!((v1.dim.eval_at(0.5) - 0.25).abs() < 1e-6);
+        assert!((v1.alpha.eval_at(expected_beat2_sec * 0.5) - 0.5).abs() < 1e-6);
+        assert!((v1.dim.eval_at(expected_beat2_sec * 0.5) - 0.25).abs() < 1e-6);
         let att = v1.attach.as_ref().unwrap();
         assert_eq!(att.line, 0);
         assert!((att.position_x_factor - 0.5).abs() < 1e-6);

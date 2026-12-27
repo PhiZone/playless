@@ -946,6 +946,14 @@ impl FrameRenderer {
         Ok(())
     }
 
+    /// Removes a previously registered font stack under `id` (preserving `FontId::DEFAULT`).
+    pub fn unregister_font(&mut self, id: FontId) -> bool {
+        if id == FontId::DEFAULT {
+            return false;
+        }
+        self.fonts.remove(&id).is_some()
+    }
+
     /// Resets `FontId::DEFAULT` back to the embedded default TrueType font and removes custom fonts.
     pub fn reset_fonts_to_default(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let default_font = create_default_gpu_font(
@@ -995,6 +1003,16 @@ impl FrameRenderer {
             limit,
         );
         self.textures.insert(id, tex);
+    }
+
+    /// Removes a previously registered texture under `id`, releasing its GPU resources.
+    /// Protects `TextureId::WHITE` (`TextureId(0)`) and cleans up any matching video slot.
+    pub fn unregister_texture(&mut self, id: TextureId) -> bool {
+        if id == TextureId::WHITE {
+            return false;
+        }
+        self.video_slots.remove(&id);
+        self.textures.remove(&id).is_some()
     }
 
     /// Ensures a persistent, non-mipmapped `Rgba8Unorm` video target texture exists under `id`.
@@ -1277,6 +1295,15 @@ impl FrameRenderer {
         .map_err(|e| e.0)?;
         self.compile_post_fx_pipeline(device, id, fragment_wgsl)?;
         Ok(report)
+    }
+
+    /// Removes a previously registered custom post-processing shader pipeline under `id`.
+    /// Built-in post-processing shaders remain protected.
+    pub fn unregister_shader(&mut self, id: ShaderId) -> bool {
+        if all_builtin_shaders().iter().any(|(b, _)| *b == id.0) {
+            return false;
+        }
+        self.post_fx_pipelines.remove(&id).is_some()
     }
 
     /// Checks whether `scene.effects` fits within `MAX_POST_FX_SLOTS` (including host passes)

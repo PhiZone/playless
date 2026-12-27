@@ -1849,6 +1849,13 @@ pub fn migrate_rpe_to_pzc_with_files(
 
     // 2. Global timeline & BPM change knots.
     let tempo_points = build_global_tempo_points(&raw.bpm_list);
+    let global_tempo_changes: Vec<TempoChange> = tempo_points
+        .iter()
+        .map(|p| TempoChange {
+            start_beat: p.beat,
+            bpm: p.bpm,
+        })
+        .collect();
     let bpm_knots: Vec<Beat> = tempo_points.iter().map(|p| p.beat).collect();
     let global_timeline = build_line_timeline(&raw.bpm_list, 1.0);
 
@@ -2840,23 +2847,46 @@ pub fn migrate_rpe_to_pzc_with_files(
 
     // 4. Translate `extra.json` videos and effects.
     if let Some(ex) = raw_extra {
-        let (extra_timeline, extra_use_beat) = if let Some(bpm_val) = ex.bpm.as_ref()
-            && let Ok(extra_bpms) = serde_json::from_value::<Vec<RawBpmEntry>>(bpm_val.clone())
-            && !extra_bpms.is_empty()
-        {
-            report.push(
-                DiagSeverity::Info,
-                "extra-bpm",
-                "/extra/bpm",
-                format!(
-                    "extra.json provides independent BPM table ({} entries); converted to audio seconds on global clock",
-                    extra_bpms.len()
-                ),
-            );
-            (build_line_timeline(&extra_bpms, 1.0), false)
-        } else {
-            (global_timeline.clone(), true)
-        };
+        let (extra_timeline, extra_use_beat) =
+            match super::rpe_codec::parse_extra_bpm_changes(ex.bpm.as_ref()) {
+                super::rpe_codec::ExtraBpmParse::Absent => (global_timeline.clone(), true),
+                super::rpe_codec::ExtraBpmParse::Invalid => {
+                    report.push(
+                        DiagSeverity::Warning,
+                        "extra-bpm-invalid",
+                        "/extra/bpm",
+                        "extra.json contains a malformed BPM table; falling back to chart BPMList",
+                    );
+                    (global_timeline.clone(), true)
+                }
+                super::rpe_codec::ExtraBpmParse::Valid(changes) => {
+                    if super::rpe_codec::tempo_changes_equivalent(&changes, &global_tempo_changes) {
+                        (global_timeline.clone(), true)
+                    } else if let Ok(tm) = TempoMap::new(&changes, playless_core::MusicTime::ZERO) {
+                        report.push(
+                            DiagSeverity::Info,
+                            "extra-bpm",
+                            "/extra/bpm",
+                            format!(
+                                "extra.json provides independent BPM table ({} entries); converted to audio seconds on global clock",
+                                changes.len()
+                            ),
+                        );
+                        (
+                            MusicalTimeline::new(tm, MeterMap::default(), Vec::new()),
+                            false,
+                        )
+                    } else {
+                        report.push(
+                            DiagSeverity::Warning,
+                            "extra-bpm-invalid",
+                            "/extra/bpm",
+                            "extra.json contains a malformed BPM table; falling back to chart BPMList",
+                        );
+                        (global_timeline.clone(), true)
+                    }
+                }
+            };
 
         for (v_idx, v_val) in ex.videos.iter().enumerate() {
             let Ok(rv) = serde_json::from_value::<RawExtraVideo>(v_val.clone()) else {
@@ -4755,5 +4785,116 @@ mod tests {
             l0_ink.transform.anchor,
             Some(PVec2::Source(Vec2Source::Const([-337.5, -450.0])))
         );
+    }
+
+    #[test]
+    fn migrate_extra_bpm_phira_time_matching_independent_and_malformed() {
+        let rpe = r#"{
+          "META": { "RPEVersion": 160, "name": "ExtraBpmTest", "offset": 0 },
+          "BPMList": [
+            { "startTime": [0, 0, 1], "bpm": 200.0 },
+            { "startTime": [10, 0, 1], "bpm": 100.0 },
+            { "startTime": [20, 0, 1], "bpm": 75.0 }
+          ],
+          "judgeLineList": [{}]
+        }"#;
+
+        // 1. Matching multi-BPM extra.json using Phira's `time` key: must reuse chart timeline
+        //    in Beat domain without emitting `extra-bpm` and without collapsing to the last BPM.
+        let matching_extra = r#"{
+          "bpm": [
+            { "time": [0, 0, 1], "bpm": 200.0 },
+            { "time": [10, 0, 1], "bpm": 100.0 },
+            { "time": [20, 0, 1], "bpm": 75.0 }
+          ],
+          "videos": [{ "path": "bg.mp4", "time": [10, 0, 1] }],
+          "effects": [
+            { "start": [10, 0, 1], "end": [20, 0, 1], "shader": "grayscale", "vars": { "factor": 0.5 } }
+          ]
+        }"#;
+        let mig_match =
+            migrate_rpe_to_pzc(rpe, Some(matching_extra), &RpeMigrateOptions::default()).unwrap();
+        assert!(
+            !mig_match
+                .report
+                .diagnostics
+                .iter()
+                .any(|d| d.category == "extra-bpm" || d.category == "extra-bpm-invalid"),
+            "matching extra.bpm should fold cleanly onto chart timeline: {:?}",
+            mig_match.report.diagnostics
+        );
+        let vid_idx = mig_match.compiled.node_index["video_node_0"];
+        assert_eq!(
+            mig_match.project.nodes[vid_idx].start,
+            Some(TimeSpec::Beat(Beat::from_whole(10)))
+        );
+        // 10 beats at 200 BPM = 3.0s; 10..20 beats at 100 BPM = 3.0s..9.0s.
+        assert_eq!(mig_match.compiled.nodes[vid_idx].start_ns, Some(3_000_000_000));
+        let fx_idx = mig_match.compiled.node_index["fx_0_grayscale"];
+        assert_eq!(mig_match.compiled.nodes[fx_idx].start_ns, Some(3_000_000_000));
+        assert_eq!(mig_match.compiled.nodes[fx_idx].end_ns, Some(9_000_000_000));
+
+        // 2. Independent Phira scalar BPM (`"bpm": 60`) converts beat 10 -> 10.0s in AudioNs.
+        let scalar_extra = r#"{
+          "bpm": 60,
+          "videos": [{ "path": "bg.mp4", "time": [10, 0, 1] }],
+          "effects": [
+            { "start": [10, 0, 1], "end": [12, 0, 1], "shader": "grayscale", "vars": { "factor": 0.5 } }
+          ]
+        }"#;
+        let mig_scalar =
+            migrate_rpe_to_pzc(rpe, Some(scalar_extra), &RpeMigrateOptions::default()).unwrap();
+        assert!(
+            mig_scalar
+                .report
+                .diagnostics
+                .iter()
+                .any(|d| d.category == "extra-bpm" && d.severity == DiagSeverity::Info)
+        );
+        let vid_idx = mig_scalar.compiled.node_index["video_node_0"];
+        assert_eq!(
+            mig_scalar.project.nodes[vid_idx].start,
+            Some(TimeSpec::AudioNs(10_000_000_000))
+        );
+        let fx_idx = mig_scalar.compiled.node_index["fx_0_grayscale"];
+        assert_eq!(mig_scalar.compiled.nodes[fx_idx].start_ns, Some(10_000_000_000));
+        assert_eq!(mig_scalar.compiled.nodes[fx_idx].end_ns, Some(12_000_000_000));
+
+        // 3. Independent multi-BPM extra.json (`time` key) uses its own tempo map accurately.
+        let indie_list_extra = r#"{
+          "bpm": [
+            { "time": [0, 0, 1], "bpm": 120.0 },
+            { "time": [4, 0, 1], "bpm": 60.0 }
+          ],
+          "effects": [
+            { "start": [4, 0, 1], "end": [6, 0, 1], "shader": "grayscale", "vars": { "factor": 0.5 } }
+          ]
+        }"#;
+        let mig_indie =
+            migrate_rpe_to_pzc(rpe, Some(indie_list_extra), &RpeMigrateOptions::default()).unwrap();
+        let fx_idx = mig_indie.compiled.node_index["fx_0_grayscale"];
+        // 4 beats @ 120 BPM = 2.0s; +2 beats @ 60 BPM = 4.0s.
+        assert_eq!(mig_indie.compiled.nodes[fx_idx].start_ns, Some(2_000_000_000));
+        assert_eq!(mig_indie.compiled.nodes[fx_idx].end_ns, Some(4_000_000_000));
+
+        // 4. Malformed extra.bpm missing `time`/`startTime` must NOT silently default to beat 0.
+        let malformed_extra = r#"{
+          "bpm": [
+            { "bpm": 200.0 },
+            { "bpm": 75.0 }
+          ],
+          "videos": [{ "path": "bg.mp4", "time": [10, 0, 1] }]
+        }"#;
+        let mig_bad =
+            migrate_rpe_to_pzc(rpe, Some(malformed_extra), &RpeMigrateOptions::default()).unwrap();
+        assert!(
+            mig_bad
+                .report
+                .diagnostics
+                .iter()
+                .any(|d| d.category == "extra-bpm-invalid" && d.severity == DiagSeverity::Warning)
+        );
+        let vid_idx = mig_bad.compiled.node_index["video_node_0"];
+        assert_eq!(mig_bad.compiled.nodes[vid_idx].start_ns, Some(3_000_000_000));
     }
 }
