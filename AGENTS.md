@@ -24,7 +24,7 @@ Engineering rules and verification gates for `PhiZone/playless` (Rust workspace,
 
 ## 5. Git & Formatting Discipline
 - Preserve LF line endings (`.gitattributes`).
-- Format commit messages strictly with **Conventional Commits**: `<type>(<scope>): <concise imperative summary>`.
+- Format commit messages with **Conventional Commits**: `<type>[optional (<scope>)]: <concise imperative summary>` (omit `(<scope>)` when a commit spans multiple crates or a scope adds no meaningful signal).
 - Never run `git commit` or `git push` without explicit user confirmation.
 
 ## 6. Verification Gates (Run from Workspace Root)
