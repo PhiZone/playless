@@ -71,7 +71,7 @@ impl NativeAudioEngine {
                 .collect(),
         );
 
-        let (cmd_tx, cmd_rx) = RingBuffer::new(256);
+        let (cmd_tx, cmd_rx) = RingBuffer::new(1024);
         let anchor_slot = Arc::new(ClockAnchorSlot::new());
         let mixer = AudioMixer::new(sample_rate, bgm_prepared, bank, cmd_rx, anchor_slot.clone());
 

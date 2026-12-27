@@ -1,9 +1,43 @@
 use std::collections::BTreeMap;
 
 use playless_assets::{AssetArchive, is_video_extension};
+use playless_mode_api::ModeError;
 
-use crate::rpe_compat::ModeError;
-use crate::rpe_compat::rpe_codec::normalize_video_rel_path;
+/// Validates and normalizes a chart-relative video path, rejecting absolute paths,
+/// Windows drive prefixes, UNC paths, and `..` traversal components.
+pub fn normalize_video_rel_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    if trimmed.starts_with('\\') || normalized.starts_with("//") {
+        return None;
+    }
+    let rel = normalized.trim_start_matches('/');
+    if rel.is_empty() {
+        return None;
+    }
+    let bytes = rel.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
 
 const MAX_CHART_BYTES: usize = 32 * 1024 * 1024;
 const MAX_EXTRA_BYTES: usize = 16 * 1024 * 1024;

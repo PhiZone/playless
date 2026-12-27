@@ -78,6 +78,9 @@ impl HeadlessRenderer {
     pub fn register_texture(&mut self, id: TextureId, data: &TextureData) {
         self.frame_renderer
             .register_texture(&self.device, &self.queue, id, data);
+        if (data.width as u64) * (data.height as u64) >= 262_144 {
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        }
     }
 
     pub fn update_video_rgba(

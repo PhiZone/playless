@@ -26,6 +26,8 @@ use crate::rules::{
 };
 
 pub const RULE_REVISION: &str = "phigros/1";
+/// Real-time lag threshold beyond which autoplay hitsounds are muted during fast-forward catch-up.
+pub const FAST_FORWARD_MUTE_REAL_LAG_SEC: f64 = 0.1;
 
 const NATIVE_TAP_HOLD_X_RANGE: f64 = 1.9;
 const NATIVE_WIDE_X_RANGE: f64 = 2.1;
@@ -67,6 +69,18 @@ pub struct RuleAbort {
     pub reason: String,
 }
 
+fn default_hold_next_tick_k() -> u32 {
+    1
+}
+
+#[inline]
+fn native_fx_seed(note_ordinal: u32, tick_idx: u32) -> u64 {
+    let mut z = ((note_ordinal as u64) << 32) | (tick_idx as u64);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 #[derive(Copy, Clone, Debug, Serialize, Deserialize)]
 pub struct NativeNoteState {
     pub phase: NotePhase,
@@ -78,6 +92,8 @@ pub struct NativeNoteState {
     pub hold_head_delta_sec: f64,
     pub hold_outside_since_ns: Option<i64>,
     pub hold_sound_played: bool,
+    #[serde(default = "default_hold_next_tick_k")]
+    pub hold_next_tick_k: u32,
 }
 
 impl Default for NativeNoteState {
@@ -92,6 +108,7 @@ impl Default for NativeNoteState {
             hold_head_delta_sec: 0.0,
             hold_outside_since_ns: None,
             hold_sound_played: false,
+            hold_next_tick_k: 1,
         }
     }
 }
@@ -242,6 +259,8 @@ pub struct RuleSnapshot {
 pub struct PlayableNoteEntry {
     pub playable_idx: usize,
     pub node_idx: usize,
+    /// Declaration-order 0-based ordinal across all Note nodes in the project (deterministic particle seed).
+    pub note_ordinal: u32,
     pub note_type: NoteType,
     pub info: CompiledNoteInfo,
 }
@@ -307,6 +326,19 @@ impl JudgeEngine {
         profile: JudgementProfile,
         dpi: f64,
     ) -> Self {
+        // Assign deterministic time-sorted note ordinals across all Note nodes (playable and fake)
+        // so hit-effect burst seeds are invariant to node declaration order and match RPE note IDs.
+        let mut all_notes: Vec<(usize, i64)> = compiled
+            .nodes
+            .iter()
+            .filter_map(|cn| cn.note.as_ref().map(|info| (cn.idx, info.at_ns)))
+            .collect();
+        all_notes.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let mut node_ordinal = vec![0_u32; compiled.nodes.len()];
+        for (ord, &(node_idx, _)) in all_notes.iter().enumerate() {
+            node_ordinal[node_idx] = ord as u32;
+        }
+
         let mut playable_notes: Vec<PlayableNoteEntry> = compiled
             .nodes
             .iter()
@@ -318,6 +350,7 @@ impl JudgeEngine {
                 Some(PlayableNoteEntry {
                     playable_idx: 0,
                     node_idx: cn.idx,
+                    note_ordinal: node_ordinal[cn.idx],
                     note_type: NoteType::parse(&info.note_type).unwrap_or(NoteType::Tap),
                     info: info.clone(),
                 })
@@ -339,10 +372,10 @@ impl JudgeEngine {
         }
 
         let mut simultaneous = vec![false; compiled.nodes.len()];
-        for pair in playable_notes.windows(2) {
-            if pair[0].info.at_ns == pair[1].info.at_ns {
-                simultaneous[pair[0].node_idx] = true;
-                simultaneous[pair[1].node_idx] = true;
+        for pair in all_notes.windows(2) {
+            if pair[0].1 == pair[1].1 {
+                simultaneous[pair[0].0] = true;
+                simultaneous[pair[1].0] = true;
             }
         }
         let n = playable_notes.len();
@@ -632,6 +665,10 @@ impl JudgeEngine {
         // Autoplay path: deterministic head hitsound + valid settle commit + Hooks!
         if self.autoplay {
             self.step_autoplay(compiled, music_time_ns, output_px, audio_out)?;
+            self.emit_hold_effect_ticks(compiled, music_time_ns, output_px);
+            let now_sec = music_time_ns as f64 * 1e-9;
+            self.active_effects
+                .retain(|fx| now_sec >= fx.spawn_sec - 0.05 && now_sec - fx.spawn_sec <= 2.0);
             self.last_music_ns = music_time_ns;
             self.last_judge_ns = judge_time_ns;
             self.display_score.set_target(self.chart_score as f64);
@@ -728,6 +765,11 @@ impl JudgeEngine {
             prev_t = t;
         }
 
+        self.emit_hold_effect_ticks(compiled, music_time_ns, output_px);
+        let now_sec = music_time_ns as f64 * 1e-9;
+        self.active_effects
+            .retain(|fx| now_sec >= fx.spawn_sec - 0.05 && now_sec - fx.spawn_sec <= 2.0);
+
         self.last_music_ns = music_time_ns;
         self.last_judge_ns = judge_time_ns;
         self.display_score.set_target(self.chart_score as f64);
@@ -797,11 +839,7 @@ impl JudgeEngine {
                 NotePhase::Pending => true,
                 NotePhase::Holding => {
                     let info = &self.playable_notes[i].info;
-                    music_time_ns
-                        >= info
-                            .until_ns
-                            .unwrap_or(info.at_ns)
-                            .saturating_sub((HOLD_TAIL_SETTLE * 1e9).round() as i64)
+                    music_time_ns >= info.until_ns.unwrap_or(info.at_ns)
                 }
             })
         {
@@ -832,7 +870,6 @@ impl JudgeEngine {
             }
             match note_type {
                 NoteType::Hold => {
-                    let settle_ns = until_ns - (HOLD_TAIL_SETTLE * 1e9).round() as i64;
                     if !self.notes[i].hold_sound_played {
                         self.notes[i].hold_sound_played = true;
                         self.notes[i].phase = NotePhase::Holding;
@@ -847,11 +884,11 @@ impl JudgeEngine {
                                 compiled, i, at_ns, &stage, &vars, &poses, &snap, false, audio_out,
                             );
                         }
-                        self.spawn_hit_effect(
-                            compiled, i, at_ns, &stage, &vars, &poses, &snap, false,
+                        self.spawn_hit_effect_at(
+                            compiled, i, at_ns, output_px, false, 0,
                         );
                     }
-                    if music_time_ns >= settle_ns || music_time_ns >= until_ns {
+                    if music_time_ns >= until_ns {
                         self.notes[i].phase = NotePhase::Completed(PhigrosGrade::Perfect);
                         batch_finals.push((i, PhigrosGrade::Perfect, 0.0));
                     }
@@ -867,7 +904,7 @@ impl JudgeEngine {
                             compiled, i, at_ns, &stage, &vars, &poses, &snap, false, audio_out,
                         );
                     }
-                    self.spawn_hit_effect(compiled, i, at_ns, &stage, &vars, &poses, &snap, false);
+                    self.spawn_hit_effect_at(compiled, i, at_ns, output_px, false, 0);
                     batch_finals.push((i, PhigrosGrade::Perfect, 0.0));
                 }
             }
@@ -1044,6 +1081,7 @@ impl JudgeEngine {
                                 &poses,
                                 &rule_snap,
                                 grade == PhigrosGrade::Good,
+                                0,
                             );
                         }
                         batch_finals.push((best_idx, grade, dt));
@@ -1076,6 +1114,7 @@ impl JudgeEngine {
                                     &poses,
                                     &rule_snap,
                                     head_grade == PhigrosGrade::Good,
+                                    0,
                                 );
                             }
                         } else {
@@ -1178,7 +1217,7 @@ impl JudgeEngine {
                             audio_out,
                         );
                         self.spawn_hit_effect(
-                            compiled, i, music_t_ns, &stage, &vars, &poses, &rule_snap, false,
+                            compiled, i, music_t_ns, &stage, &vars, &poses, &rule_snap, false, 0,
                         );
                         batch_finals.push((i, PhigrosGrade::Perfect, dt));
                     } else if !self.notes[i].drag_marked && dt < -win_d {
@@ -1194,7 +1233,7 @@ impl JudgeEngine {
                             audio_out,
                         );
                         self.spawn_hit_effect(
-                            compiled, i, music_t_ns, &stage, &vars, &poses, &rule_snap, false,
+                            compiled, i, music_t_ns, &stage, &vars, &poses, &rule_snap, false, 0,
                         );
                         batch_finals.push((i, PhigrosGrade::Perfect, dt));
                     } else if !self.notes[i].flick_matched && dt <= -win_f {
@@ -1235,6 +1274,7 @@ impl JudgeEngine {
                                         &poses,
                                         &rule_snap,
                                         head_grade == PhigrosGrade::Good,
+                                        0,
                                     );
                                 }
                             } else if now_sec > tail_sec + delayed_miss_sec {
@@ -2700,6 +2740,7 @@ impl JudgeEngine {
         poses: &[EvaluatedNodePose],
         snap: &RuleEvalSnapshot,
         is_good: bool,
+        tick_idx: u32,
     ) {
         if self
             .suppress_sound_and_fx_until_ns
@@ -2745,17 +2786,97 @@ impl JudgeEngine {
             });
 
         self.active_effects.push(ActiveHitEffect {
-            note_id: playable_idx as u32,
+            note_id: entry.note_ordinal,
             spawn_sec: music_t_ns as f64 * 1e-9,
             world_pos_px: [px[0] as f32, px[1] as f32],
             rot_rad: pose.world_rotation.to_radians() as f32,
             is_good,
             tint_override,
-            seed: (playable_idx as u64)
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                .wrapping_add(music_t_ns as u64),
+            seed: native_fx_seed(entry.note_ordinal, tick_idx),
             z_index,
         });
+    }
+
+    /// Evaluates the scene at exact `effect_t_ns` so hit-effect landing positions on moving
+    /// judge lines stay accurate across arbitrary frame cadences.
+    fn spawn_hit_effect_at(
+        &mut self,
+        compiled: &CompiledProject,
+        playable_idx: usize,
+        effect_t_ns: i64,
+        output_px: [f64; 2],
+        is_good: bool,
+        tick_idx: u32,
+    ) {
+        if self
+            .suppress_sound_and_fx_until_ns
+            .is_some_and(|s| effect_t_ns <= s)
+        {
+            return;
+        }
+        let snap = self.visual_snapshot(compiled, effect_t_ns);
+        let Ok((stage, vars, poses)) = compiled.eval_scene_at(effect_t_ns, output_px, &snap) else {
+            return;
+        };
+        self.spawn_hit_effect(
+            compiled,
+            playable_idx,
+            effect_t_ns,
+            &stage,
+            &vars,
+            &poses,
+            &snap,
+            is_good,
+            tick_idx,
+        );
+    }
+
+    /// Emits periodic half-beat Hold hit-effect ticks (`at_beat + k / 2`) while a Hold is active
+    /// or settled cleanly until its tail time.
+    fn emit_hold_effect_ticks(
+        &mut self,
+        compiled: &CompiledProject,
+        music_time_ns: i64,
+        output_px: [f64; 2],
+    ) {
+        let horizon_ns = music_time_ns.saturating_sub(1_600_000_000);
+        for i in 0..self.playable_notes.len() {
+            if self.playable_notes[i].note_type != NoteType::Hold {
+                continue;
+            }
+            let st = self.notes[i];
+            if !st.hold_sound_played {
+                continue;
+            }
+            let is_good = match st.phase {
+                NotePhase::Holding => st.hold_head_grade == Some(PhigrosGrade::Good),
+                NotePhase::Completed(PhigrosGrade::Perfect) => false,
+                NotePhase::Completed(PhigrosGrade::Good) => true,
+                _ => continue,
+            };
+            let at_ns = self.playable_notes[i].info.at_ns;
+            let until_ns = self.playable_notes[i].info.until_ns.unwrap_or(at_ns);
+            if music_time_ns < at_ns || until_ns <= at_ns {
+                continue;
+            }
+            let start_beat = self.playable_notes[i].info.at_beat_f64;
+            let mut k = st.hold_next_tick_k.max(1);
+            let mut emitted = 0u32;
+            while emitted < 256 {
+                let tick_beat = start_beat + (k as f64) * 0.5;
+                let tick_sec = compiled.timeline.beat_f64_to_sec(tick_beat);
+                let tick_ns = (tick_sec * 1e9).round() as i64;
+                if tick_ns > music_time_ns || tick_ns >= until_ns {
+                    break;
+                }
+                if tick_ns >= horizon_ns {
+                    self.spawn_hit_effect_at(compiled, i, tick_ns, output_px, is_good, k);
+                }
+                k = k.saturating_add(1);
+                emitted += 1;
+            }
+            self.notes[i].hold_next_tick_k = k;
+        }
     }
 
     pub fn snapshot(&self) -> RuleSnapshot {

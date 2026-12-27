@@ -36,6 +36,7 @@ pub struct PhigrosConfig {
     pub flip: ChartFlip,
     pub duration_sec: Option<f64>,
     pub render: RenderOptions,
+    pub ending: crate::assets::EndingAssets,
 }
 
 impl Default for PhigrosConfig {
@@ -47,6 +48,7 @@ impl Default for PhigrosConfig {
             flip: ChartFlip::default(),
             duration_sec: None,
             render: RenderOptions::default(),
+            ending: crate::assets::EndingAssets::default(),
         }
     }
 }
@@ -78,6 +80,14 @@ impl PhigrosMode {
         let mut last_ns: i64 = 0;
         for n in &judge.playable_notes {
             last_ns = last_ns.max(n.info.until_ns.unwrap_or(n.info.at_ns));
+        }
+        for cn in &compiled.nodes {
+            if let Some(s) = cn.start_ns {
+                last_ns = last_ns.max(s);
+            }
+            if let Some(e) = cn.end_ns {
+                last_ns = last_ns.max(e);
+            }
         }
         for ev in &compiled.static_events {
             last_ns = last_ns.max(ev.time_ns);
@@ -125,8 +135,103 @@ impl PhigrosMode {
         Ok(mode)
     }
 
+    /// Constructs the built-in 17-note native `pzc/1` showcase chart for smoke tests and previews.
+    pub fn new_sample(config: PhigrosConfig) -> Self {
+        Self::from_json_str(sample_pzc_chart_json(), config)
+            .expect("built-in sample pzc/1 chart must compile")
+    }
+
     pub fn rule_revision(&self) -> &'static str {
         RULE_REVISION
+    }
+
+    pub fn score(&self) -> u32 {
+        self.judge.play_result().score
+    }
+
+    pub fn display_score(&self) -> u32 {
+        self.judge.play_result().score
+    }
+
+    pub fn counts(&self) -> (u32, u32, u32, u32) {
+        let r = self.judge.play_result();
+        (r.perfect, r.good, r.bad, r.miss)
+    }
+
+    pub fn combo(&self) -> u32 {
+        self.judge.combo
+    }
+
+    pub fn max_combo(&self) -> u32 {
+        self.judge.max_combo
+    }
+
+    pub fn accuracy(&self) -> f64 {
+        self.judge.play_result().accuracy
+    }
+
+    pub fn std_dev_ms(&self) -> f64 {
+        self.judge.play_result().std_dev_ms
+    }
+
+    pub fn rank(&self) -> crate::rules::ResultRank {
+        self.judge.play_result().rank
+    }
+
+    pub fn beat_at(&self, sec: f64) -> f64 {
+        self.compiled.timeline.beat_at_sec(sec)
+    }
+
+    pub fn bpm_at(&self, sec: f64) -> f64 {
+        let beat = self.beat_at(sec);
+        let scaled = (beat * 1024.0).round() as i64;
+        self.timeline()
+            .tempo_map()
+            .bpm_at_beat(playless_core::Beat::new(scaled, 1024))
+    }
+
+    pub fn title(&self) -> &str {
+        self.compiled.project.meta.title.as_deref().unwrap_or("")
+    }
+
+    pub fn artist(&self) -> &str {
+        self.compiled.project.meta.artist.as_deref().unwrap_or("")
+    }
+
+    pub fn charter(&self) -> &str {
+        self.compiled
+            .project
+            .meta
+            .authors
+            .first()
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    pub fn level(&self) -> &str {
+        self.compiled.project.meta.level.as_deref().unwrap_or("")
+    }
+
+    pub fn set_flip(&mut self, flip: ChartFlip) {
+        self.config.flip = flip;
+        self.judge.flip = flip;
+    }
+
+    pub fn set_dpi(&mut self, dpi: f64) {
+        self.config.dpi = dpi;
+        self.judge.dpi = dpi;
+    }
+
+    pub fn set_challenge_mode(&mut self, challenge_mode: bool) {
+        if self.config.challenge_mode == challenge_mode {
+            return;
+        }
+        self.config.challenge_mode = challenge_mode;
+        self.judge.profile = if challenge_mode {
+            JudgementProfile::challenge()
+        } else {
+            JudgementProfile::standard()
+        };
     }
 
     pub fn set_duration_sec(&mut self, dur: f64) {
@@ -145,6 +250,14 @@ impl PhigrosMode {
     /// Queues a raw OS contact snapshot to be consumed on the next `step()` call (for `onAbsent` gates).
     pub fn push_raw_contact_snapshot(&mut self, snap: RawContactSnapshot) {
         self.pending_raw_snapshots.push(snap);
+    }
+
+    pub fn duration_sec(&self) -> f64 {
+        self.duration_sec
+    }
+
+    pub fn play_result(&self) -> crate::rules::PhigrosPlayResult {
+        self.judge.play_result()
     }
 
     pub fn finish_sec(&self) -> f64 {
@@ -192,6 +305,14 @@ impl PhigrosMode {
             let mut last_ns: i64 = 0;
             for n in &judge.playable_notes {
                 last_ns = last_ns.max(n.info.until_ns.unwrap_or(n.info.at_ns));
+            }
+            for cn in &compiled.nodes {
+                if let Some(s) = cn.start_ns {
+                    last_ns = last_ns.max(s);
+                }
+                if let Some(e) = cn.end_ns {
+                    last_ns = last_ns.max(e);
+                }
             }
             for ev in &compiled.static_events {
                 last_ns = last_ns.max(ev.time_ns);
@@ -313,10 +434,8 @@ impl PhigrosMode {
                     auto_progress: None,
                     hit_space: None,
                 };
-                let dur = media_durations
-                    .get(source)
-                    .copied()
-                    .unwrap_or(self.duration_sec);
+                let known_dur = media_durations.get(source).copied();
+                let dur = known_dur.unwrap_or(self.duration_sec);
                 if let Ok(t_sec) = playback.eval_media_seconds(
                     cn.start_ns.unwrap_or(0),
                     music_time_ns,
@@ -325,6 +444,13 @@ impl PhigrosMode {
                     &tctx,
                     &env,
                 ) {
+                    let do_loop = playback.loop_playback.unwrap_or(false);
+                    if !do_loop
+                        && let Some(d) = known_dur
+                        && t_sec >= d
+                    {
+                        continue;
+                    }
                     out.push((source.clone(), t_sec));
                 }
             }
@@ -374,6 +500,14 @@ impl GameMode for PhigrosMode {
         MusicTime::from_secs_f64(-INTRO_DURATION_SEC)
     }
 
+    fn can_pause(&self) -> bool {
+        self.now_ns >= 0 && (self.now_ns as f64 * 1e-9) < self.duration_sec
+    }
+
+    fn can_seek(&self) -> bool {
+        self.config.autoplay
+    }
+
     fn step(&mut self, ctx: &StepContext, inputs: &[TimestampedInput]) -> StepOutput {
         let music_ns = ctx.music_time.as_nanos();
         let judge_ns = ctx.judge_time.as_nanos();
@@ -385,6 +519,12 @@ impl GameMode for PhigrosMode {
         ];
         let snaps = std::mem::take(&mut self.pending_raw_snapshots);
         let mut audio_triggers = Vec::new();
+        if music_ns < 0 {
+            return StepOutput {
+                audio_triggers,
+                finished: false,
+            };
+        }
         let dur_ns = (self.duration_sec * 1e9).round() as i64;
 
         if music_ns >= dur_ns {
@@ -466,6 +606,13 @@ impl GameMode for PhigrosMode {
             &self.config.render,
             out,
         );
+        if let Some(region) = out
+            .actions
+            .iter_mut()
+            .find(|r| r.id == playless_mode_api::PAUSE_ACTION)
+        {
+            region.size = region.size.map(|v| v.max(44.0 * ctx.viewport.scale_factor));
+        }
     }
 
     fn on_pause(&mut self) {
@@ -593,9 +740,9 @@ impl GameMode for PhigrosMode {
             autoplay: res.autoplay,
             challenge: res.challenge_mode,
             artwork: cover_tex,
-            grade_image: None,
-            ending_clip: None,
-            ending_loop_sec: 0.0,
+            grade_image: self.config.ending.images.get(res.rank.as_str()).copied(),
+            ending_clip: self.config.ending.music,
+            ending_loop_sec: self.config.ending.loop_sec,
         })
     }
 
@@ -967,6 +1114,75 @@ impl SceneInspectable for PhigrosMode {
     }
 }
 
+/// Built-in 17-note native `pzc/1` showcase chart used by sample playback and tests.
+pub fn sample_pzc_chart_json() -> &'static str {
+    r##"{
+  "format": "pzc/1",
+  "mode": "phigros/1",
+  "meta": {
+    "title": "Playless Built-in Showcase",
+    "artist": "PhiZone",
+    "authors": ["Playless Clean-Room"],
+    "level": "IN Lv.14"
+  },
+  "music": "bgm",
+  "assets": {
+    "bgm": { "kind": "audio", "path": "bgm.ogg" }
+  },
+  "timing": {
+    "tempo": [
+      { "beat": 0, "bpm": 140 },
+      { "beat": 8, "bpm": 175 }
+    ]
+  },
+  "stage": {
+    "design": [1350, 900]
+  },
+  "shapes": {
+    "bar": { "kind": "rect", "size": [4000, 6.75] }
+  },
+  "scrolls": {
+    "main": { "unit": "duPerSecond", "speed": 1200 },
+    "side": { "unit": "duPerSecond", "speed": 960 }
+  },
+  "nodes": [
+    {
+      "id": "line_0",
+      "kind": "group",
+      "transform": { "position": [0, 240] }
+    },
+    {
+      "id": "line_0_ink",
+      "parent": "line_0",
+      "kind": "shape",
+      "geometry": { "shape": "bar" }
+    },
+    { "id": "n0",  "parent": "line_0", "kind": "note", "type": "tap",   "at": { "beat": 1 },    "scroll": "main", "transform": { "position": [-240, 0] } },
+    { "id": "n1",  "parent": "line_0", "kind": "note", "type": "tap",   "at": { "beat": 1 },    "scroll": "main", "transform": { "position": [240, 0] } },
+    { "id": "n2",  "parent": "line_0", "kind": "note", "type": "drag",  "at": { "beat": 2 },    "scroll": "main", "transform": { "position": [-120, 0] } },
+    { "id": "n3",  "parent": "line_0", "kind": "note", "type": "drag",  "at": { "beat": [2, 1, 2] },  "scroll": "main", "transform": { "position": [0, 0] } },
+    { "id": "n4",  "parent": "line_0", "kind": "note", "type": "flick", "at": { "beat": 3 },    "scroll": "main", "transform": { "position": [140, 0] } },
+    { "id": "n5",  "parent": "line_0", "kind": "note", "type": "hold",  "at": { "beat": 4 },    "until": { "beat": 6 },  "scroll": "main", "transform": { "position": [-160, 0] } },
+    { "id": "n6",  "parent": "line_0", "kind": "note", "type": "tap",   "at": { "beat": 5 },    "scroll": "main", "transform": { "position": [180, 0] } },
+    { "id": "n7",  "parent": "line_0", "kind": "note", "type": "flick", "at": { "beat": [6, 1, 2] },  "scroll": "main", "transform": { "position": [80, 0] } },
+    { "id": "n8",  "parent": "line_0", "kind": "note", "type": "tap",   "at": { "beat": 8 },    "scroll": "main", "transform": { "position": [-260, 0] } },
+    { "id": "n9",  "parent": "line_0", "kind": "note", "type": "flick", "at": { "beat": 8 },    "scroll": "main", "transform": { "position": [260, 0] } },
+    { "id": "n10", "parent": "line_0", "kind": "note", "type": "hold",  "at": { "beat": 9 },    "until": { "beat": 11 }, "scroll": "main", "transform": { "position": [0, 0] } },
+    { "id": "n11", "parent": "line_0", "kind": "note", "type": "drag",  "at": { "beat": 12 },   "scroll": "main", "transform": { "position": [-150, 0] } },
+    { "id": "n12", "parent": "line_0", "kind": "note", "type": "drag",  "at": { "beat": [12, 1, 2] }, "scroll": "main", "transform": { "position": [150, 0] } },
+    {
+      "id": "line_1",
+      "kind": "group",
+      "transform": { "position": [0, -200], "rotation": 180 }
+    },
+    { "id": "n13", "parent": "line_1", "kind": "note", "type": "tap",   "at": { "beat": 3 },    "scroll": "side", "transform": { "position": [-220, 0] } },
+    { "id": "n14", "parent": "line_1", "kind": "note", "type": "drag",  "at": { "beat": 7 },    "scroll": "side", "transform": { "position": [220, 0] } },
+    { "id": "n15", "parent": "line_0", "kind": "note", "type": "tap",   "at": { "beat": 10 },   "scroll": "side", "transform": { "position": [-180, 0] } },
+    { "id": "n16", "parent": "line_0", "kind": "note", "type": "flick", "at": { "beat": 11 },   "scroll": "side", "transform": { "position": [180, 0] } }
+  ]
+}"##
+}
+
 /// Helper to build a `ViewportMetrics` from width and height.
 pub fn viewport_px(w: u32, h: u32) -> ViewportMetrics {
     ViewportMetrics::from_physical(w, h)
@@ -1016,6 +1232,7 @@ pub fn apply_pzc_bundle_assets(
     let mut next_font: u32 = 100;
     let mut next_shader: u32 = 100;
 
+    let cover_asset_id = bundle.project.meta.cover.as_deref();
     for (asset_id, asset) in &bundle.project.assets {
         let path = asset.path.as_str();
         let Some(bytes) = bundle.files.get(path) else {
@@ -1034,6 +1251,25 @@ pub fn apply_pzc_bundle_assets(
                         mode.asset_bindings_mut()
                             .images
                             .insert(asset_id.clone(), (tid, [tex.width, tex.height]));
+                        if cover_asset_id == Some(asset_id.as_str()) {
+                            let bg_aspect = tex.width.max(1) as f32 / tex.height.max(1) as f32;
+                            let processed = tex.blurred_and_dimmed(
+                                mode.config.render.bg_blur,
+                                mode.config.render.bg_luminance,
+                            );
+                            let outer = processed.desaturated_and_dimmed(0.25, 0.55);
+                            sink.register_texture(
+                                crate::PhigrosTextureSlots::BACKGROUND,
+                                &processed,
+                            );
+                            sink.register_texture(
+                                crate::PhigrosTextureSlots::BACKGROUND_OUTER,
+                                &outer,
+                            );
+                            mode.config.render.has_background_texture = true;
+                            mode.config.render.has_outer_background_texture = true;
+                            mode.config.render.background_aspect = bg_aspect;
+                        }
                         report.images_loaded += 1;
                     }
                     Err(e) => {

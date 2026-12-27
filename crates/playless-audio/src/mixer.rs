@@ -105,6 +105,7 @@ pub struct AudioMixer {
     hitsound_volume: f32,
     voices: [ActiveVoice; MAX_ACTIVE_VOICES],
     scheduled: [ScheduledHitsound; MAX_SCHEDULED_HITSOUNDS],
+    scheduled_len: usize,
 }
 
 impl AudioMixer {
@@ -130,6 +131,7 @@ impl AudioMixer {
             hitsound_volume: 1.0,
             voices: [ActiveVoice::default(); MAX_ACTIVE_VOICES],
             scheduled: [ScheduledHitsound::default(); MAX_SCHEDULED_HITSOUNDS],
+            scheduled_len: 0,
         }
     }
 
@@ -173,16 +175,14 @@ impl AudioMixer {
     }
 
     fn enqueue_scheduled(&mut self, id: u32, music_time: MusicTime, gain: f32) {
-        for slot in &mut self.scheduled {
-            if !slot.active {
-                *slot = ScheduledHitsound {
-                    active: true,
-                    id,
-                    music_time,
-                    gain,
-                };
-                return;
-            }
+        if self.scheduled_len < MAX_SCHEDULED_HITSOUNDS {
+            self.scheduled[self.scheduled_len] = ScheduledHitsound {
+                active: true,
+                id,
+                music_time,
+                gain,
+            };
+            self.scheduled_len += 1;
         }
     }
 
@@ -200,9 +200,10 @@ impl AudioMixer {
                     for v in &mut self.voices {
                         v.active = false;
                     }
-                    for s in &mut self.scheduled {
+                    for s in &mut self.scheduled[..self.scheduled_len] {
                         s.active = false;
                     }
+                    self.scheduled_len = 0;
                 }
                 AudioCommand::SetRate(r) => {
                     if r.is_finite() && r > 0.0 {
@@ -253,9 +254,10 @@ impl AudioMixer {
                     self.enqueue_scheduled(id, music_time, gain);
                 }
                 AudioCommand::ClearScheduledHitsounds => {
-                    for s in &mut self.scheduled {
+                    for s in &mut self.scheduled[..self.scheduled_len] {
                         s.active = false;
                     }
+                    self.scheduled_len = 0;
                 }
             }
         }
@@ -303,14 +305,21 @@ impl AudioMixer {
             let mut r = 0.0_f32;
 
             if self.playing {
-                let frame_time = frames_to_music_time(self.cursor_frames, self.sample_rate);
-                // Fire any hitsounds scheduled at or before this exact sample frame.
-                for i in 0..MAX_SCHEDULED_HITSOUNDS {
-                    if self.scheduled[i].active && self.scheduled[i].music_time <= frame_time {
-                        let id = self.scheduled[i].id;
-                        let gain = self.scheduled[i].gain;
-                        self.scheduled[i].active = false;
-                        self.spawn_voice(id, gain, None, false);
+                if self.scheduled_len > 0 {
+                    let frame_time = frames_to_music_time(self.cursor_frames, self.sample_rate);
+                    // Fire any hitsounds scheduled at or before this exact sample frame.
+                    let mut i = 0;
+                    while i < self.scheduled_len {
+                        if self.scheduled[i].music_time <= frame_time {
+                            let id = self.scheduled[i].id;
+                            let gain = self.scheduled[i].gain;
+                            self.scheduled_len -= 1;
+                            self.scheduled[i] = self.scheduled[self.scheduled_len];
+                            self.scheduled[self.scheduled_len].active = false;
+                            self.spawn_voice(id, gain, None, false);
+                        } else {
+                            i += 1;
+                        }
                     }
                 }
 
@@ -627,5 +636,48 @@ mod tests {
         mixer.render_frames(&mut out, 2, HostTime::from_millis(1));
         // Ending music uses music_volume (0.4 * 0.2 = 0.08), unaffected by hitsound_volume = 0.
         assert!((out[0] - 0.08).abs() < 1e-6, "got {}", out[0]);
+    }
+
+    #[test]
+    fn chunked_scheduling_fires_beyond_1024_hitsounds() {
+        let sr = 1000;
+        let (mut tx, rx) = RingBuffer::new(256);
+        let mut bank = HitsoundBank::default();
+        let hs_id = bank.push(constant_bgm(sr, 2, 0.5));
+        let mut mixer = AudioMixer::new(
+            sr,
+            constant_bgm(sr, 10_000, 0.0),
+            bank,
+            rx,
+            Arc::new(ClockAnchorSlot::new()),
+        );
+        tx.push(AudioCommand::Play).unwrap();
+
+        let total_notes = 1500_usize;
+        let note_spacing_frames = 4_usize;
+        let total_frames = total_notes * note_spacing_frames + 16;
+        let mut audio = vec![0.0_f32; total_frames * 2];
+        let mut next_note = 0_usize;
+        let mut pos = 0_usize;
+        while pos < total_frames {
+            let block = (total_frames - pos).min(128);
+            let block_end = pos + block;
+            while next_note < total_notes && next_note * note_spacing_frames < block_end {
+                let frame = next_note * note_spacing_frames;
+                tx.push(AudioCommand::ScheduleHitsound {
+                    id: hs_id,
+                    music_time: MusicTime::from_millis(frame as i64),
+                    gain: 1.0,
+                })
+                .unwrap();
+                next_note += 1;
+            }
+            mixer.render_frames(&mut audio[pos * 2..block_end * 2], 2, HostTime::ZERO);
+            pos = block_end;
+        }
+        // Verify hitsounds both before and well past the 1024th note fired cleanly.
+        assert!((audio[100 * note_spacing_frames * 2] - 0.5).abs() < 1e-6);
+        assert!((audio[1200 * note_spacing_frames * 2] - 0.5).abs() < 1e-6);
+        assert!((audio[1499 * note_spacing_frames * 2] - 0.5).abs() < 1e-6);
     }
 }

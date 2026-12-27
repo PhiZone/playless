@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -167,6 +167,9 @@ impl PzcVideoHost {
                         .insert(asset_id.clone(), (tid, [meta.width, meta.height]));
                     if let Some(dur) = meta.duration_sec {
                         durations.insert(asset_id.clone(), dur);
+                        mode.asset_bindings_mut()
+                            .video_durations
+                            .insert(asset_id.clone(), dur);
                     }
                     entries.insert(
                         asset_id.clone(),
@@ -282,6 +285,22 @@ fn load_pzc_bundle(
     chart_id: Option<&str>,
     require_assets: bool,
 ) -> Result<PhizoneBundle, String> {
+    if let Ok(DetectedFormat::Other) = PhizoneBundle::detect_path(path) {
+        let rpe = playless_mode_phigros::rpe_compat::RpeBundle::from_path(
+            path,
+            None,
+            &playless_mode_phigros::rpe_compat::BundleLoadOptions::default(),
+        )
+        .map_err(|e| format!("failed to load RPE chart `{}`: {}", path.display(), e.0))?;
+        let (bundle, _mig) = playless_mode_phigros::rpe_compat::migrate_rpe_bundle_to_pzc_bundle(
+            &rpe,
+            &playless_mode_phigros::rpe_compat::RpeMigrateOptions::default(),
+            None,
+            true,
+        )
+        .map_err(|e| format!("failed to migrate RPE chart `{}`: {}", path.display(), e.0))?;
+        return Ok(bundle);
+    }
     playless_mode_phigros::pzc::load_bundle_from_path(
         path,
         chart_id,
@@ -688,20 +707,21 @@ pub fn cmd_check_chart(args: &[String]) -> Result<(), String> {
         }
         DetectedFormat::Other => {
             let (chart_json, extra_json) = load_raw_rpe_pair(&path, None)?;
-            let chart = playless_mode_phigros::rpe_compat::parse_rpe_chart(
+            let mig = playless_mode_phigros::rpe_compat::migrate_rpe_to_pzc(
                 &chart_json,
                 extra_json.as_deref(),
+                &playless_mode_phigros::rpe_compat::RpeMigrateOptions::default(),
             )
             .map_err(|e| e.0)?;
             let summary = serde_json::json!({
                 "detected_format": "rpe-legacy",
-                "name": chart.meta.name,
-                "level": chart.meta.level,
-                "lines": chart.lines.len(),
-                "notes": chart.notes.len(),
-                "playable_notes": chart.hittable_count,
-                "effects": chart.effects.len(),
-                "videos": chart.videos.len(),
+                "name": mig.project.meta.title,
+                "level": mig.project.meta.level,
+                "lines": mig.report.source_line_count,
+                "notes": mig.report.source_note_count,
+                "playable_notes": mig.report.source_playable_note_count,
+                "effects": mig.report.source_effect_count,
+                "videos": mig.report.source_video_count,
             });
             println!(
                 "{}",
@@ -789,6 +809,12 @@ pub fn cmd_render_chart(args: &[String]) -> Result<(), String> {
     }
 
     let mut mode = PhigrosMode::from_bundle(&bundle, cfg).map_err(|e| e.0)?;
+    if time_ms.is_finite() && time_ms > 0.0 {
+        let min_dur = (time_ms * 1e-3) + 2.0;
+        if mode.duration_sec() < min_dur {
+            mode.set_duration_sec(min_dur);
+        }
+    }
     let asset_rep = {
         let mut sink = HeadlessAssetSink(&mut renderer);
         apply_pzc_bundle_assets(&bundle, &mut mode, &mut sink)
@@ -924,6 +950,7 @@ pub fn cmd_export_chart_video(args: &[String]) -> Result<(), String> {
         ..Default::default()
     };
     cfg.render.skin = pack.skin_metrics();
+    cfg.render.hide_score_subline = true;
     cfg.render.disable_custom_shaders = disable_custom_shaders;
     let mut mode = PhigrosMode::from_bundle(&bundle, cfg).map_err(|e| e.0)?;
     let asset_rep = {
@@ -955,10 +982,11 @@ pub fn cmd_export_chart_video(args: &[String]) -> Result<(), String> {
     )?;
     let mut bank = HitsoundBank::default();
     let hs_ids: Vec<u32> = hs.into_iter().map(|b| bank.push(Arc::new(b))).collect();
-    let (mut cmd_tx, cmd_rx) = rtrb::RingBuffer::new(16384);
+    let (mut cmd_tx, cmd_rx) = rtrb::RingBuffer::new(4096);
     let slot = Arc::new(ClockAnchorSlot::new());
     let mut mixer = AudioMixer::new(sr, Arc::new(bgm_buf), bank, cmd_rx, slot);
 
+    let mut scheduled_events: Vec<(i64, u32)> = Vec::with_capacity(mode.judge.playable_notes.len());
     for note in &mode.judge.playable_notes {
         let hit_sec = note.info.at_ns as f64 * 1e-9;
         if (0.0..=dur).contains(&hit_sec) {
@@ -977,17 +1005,39 @@ pub fn cmd_export_chart_video(args: &[String]) -> Result<(), String> {
                 _ => default_idx,
             };
             let sid = hs_ids.get(idx).copied().unwrap_or_else(|| hs_ids[0]);
-            let _ = cmd_tx.push(AudioCommand::ScheduleHitsound {
-                id: sid,
-                music_time: MusicTime::from_secs_f64(hit_sec),
-                gain: 0.75,
-            });
+            scheduled_events.push((note.info.at_ns, sid));
         }
     }
+    scheduled_events.sort_unstable_by_key(|&(ns, _)| ns);
+
     let _ = cmd_tx.push(AudioCommand::Play);
     let total_audio_frames = ((dur * sr as f64).ceil() as usize).max(1);
     let mut audio_f32 = vec![0.0_f32; total_audio_frames * 2];
-    mixer.render_frames(&mut audio_f32, 2, HostTime::ZERO);
+    let chunk_frames = 4096_usize;
+    let mut ev_cursor = 0_usize;
+    let mut rendered_frames = 0_usize;
+    while rendered_frames < total_audio_frames {
+        let block = (total_audio_frames - rendered_frames).min(chunk_frames);
+        let block_end_ns = (((rendered_frames + block) as f64 / sr as f64) * 1e9).ceil() as i64;
+        while ev_cursor < scheduled_events.len() && scheduled_events[ev_cursor].0 <= block_end_ns {
+            let (ns, sid) = scheduled_events[ev_cursor];
+            if cmd_tx
+                .push(AudioCommand::ScheduleHitsound {
+                    id: sid,
+                    music_time: MusicTime::from_nanos(ns),
+                    gain: 0.75,
+                })
+                .is_err()
+            {
+                break;
+            }
+            ev_cursor += 1;
+        }
+        let s0 = rendered_frames * 2;
+        let s1 = (rendered_frames + block) * 2;
+        mixer.render_frames(&mut audio_f32[s0..s1], 2, HostTime::ZERO);
+        rendered_frames += block;
+    }
 
     let mut exporter = FfmpegExporter::spawn(
         &out_path,
@@ -1565,223 +1615,3 @@ pub fn cmd_migrate_rpe(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `playless-cli diff-rpe --chart <path> [--extra <path>] [--frames <u32>]`
-/// Runs differential comparison between legacy `rpe_compat::PhigrosMode` and migrated `pzc/1` `PhigrosMode`.
-pub fn cmd_diff_rpe(args: &[String]) -> Result<(), String> {
-    let mut chart: Option<PathBuf> = None;
-    let mut extra: Option<PathBuf> = None;
-    let mut frames = 240_u32;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--chart" => chart = Some(PathBuf::from(next_arg(args, &mut i, "--chart")?)),
-            "--extra" => extra = Some(PathBuf::from(next_arg(args, &mut i, "--extra")?)),
-            "--frames" => {
-                frames = next_arg(args, &mut i, "--frames")?
-                    .parse::<u32>()
-                    .map_err(|e| format!("invalid --frames: {e}"))?;
-            }
-            other if !other.starts_with('-') && chart.is_none() => {
-                chart = Some(PathBuf::from(other))
-            }
-            other => return Err(format!("unknown argument for diff-rpe: {other}")),
-        }
-        i += 1;
-    }
-    let chart_path = chart.ok_or_else(|| "diff-rpe requires --chart <path>".to_string())?;
-    let (chart_json, extra_json) = load_raw_rpe_pair(&chart_path, extra.as_deref())?;
-
-    let t_leg0 = Instant::now();
-    let mut leg_mode = playless_mode_phigros::rpe_compat::PhigrosMode::from_rpe_json(
-        &chart_json,
-        extra_json.as_deref(),
-        playless_mode_phigros::rpe_compat::PhigrosConfig {
-            autoplay: true,
-            ..Default::default()
-        },
-    )
-    .map_err(|e| e.0)?;
-    let leg_load_ms = t_leg0.elapsed().as_secs_f64() * 1000.0;
-
-    let t_nat0 = Instant::now();
-    let migrated = playless_mode_phigros::rpe_compat::migrate_rpe_to_pzc(
-        &chart_json,
-        extra_json.as_deref(),
-        &playless_mode_phigros::rpe_compat::RpeMigrateOptions::default(),
-    )
-    .map_err(|e| e.0)?;
-    let mut nat_mode = PhigrosMode::from_compiled(
-        migrated.compiled,
-        PhigrosConfig {
-            autoplay: true,
-            ..Default::default()
-        },
-    );
-    let nat_load_ms = t_nat0.elapsed().as_secs_f64() * 1000.0;
-
-    let offset_sec = leg_mode.chart.meta.offset_ms / 1000.0;
-    let mut leg_playable_times: Vec<f64> = leg_mode
-        .chart
-        .notes
-        .iter()
-        .filter(|n| !n.is_fake)
-        .map(|n| n.hit_time_sec + offset_sec)
-        .collect();
-    let mut nat_playable_times: Vec<f64> = nat_mode
-        .judge
-        .playable_notes
-        .iter()
-        .map(|n| n.info.at_ns as f64 * 1e-9)
-        .collect();
-    leg_playable_times.sort_by(f64::total_cmp);
-    nat_playable_times.sort_by(f64::total_cmp);
-
-    let mut max_time_diff_ms = 0.0_f64;
-    for (a, b) in leg_playable_times.iter().zip(nat_playable_times.iter()) {
-        max_time_diff_ms = max_time_diff_ms.max((a - b).abs() * 1000.0);
-    }
-
-    let dur_sec = leg_mode.duration_sec().max(4.0);
-    nat_mode.set_duration_sec(dur_sec + offset_sec.max(0.0));
-    let vp = ViewportMetrics::from_physical(1920, 1080);
-    let n_frames = frames.max(30);
-
-    let mut leg_packet = FramePacket::default();
-    let mut nat_packet = FramePacket::default();
-    let mut leg_step_ms_sum = 0.0;
-    let mut nat_step_ms_sum = 0.0;
-    let mut leg_frame_ms_sum = 0.0_f64;
-    let mut nat_frame_ms_sum = 0.0_f64;
-    let mut nat_frame_ms_max = 0.0_f64;
-    let mut unsupported_clips = 0;
-    let mut nat_peak_quads = 0_usize;
-    let mut nat_peak_meshes = 0_usize;
-    let mut leg_peak_quads = 0_usize;
-
-    let end_sec = dur_sec + 1.5;
-    for f in 0..=n_frames {
-        let chart_t = (f as f64 / n_frames as f64) * end_sec;
-        let t_leg = MusicTime::from_secs_f64(chart_t);
-        let t_nat = MusicTime::from_secs_f64(chart_t + offset_sec);
-
-        let step_start = Instant::now();
-        leg_mode.step(
-            &StepContext {
-                music_time: t_leg,
-                judge_time: t_leg,
-                playback_rate: 1.0,
-                viewport: vp,
-            },
-            &[],
-        );
-        leg_step_ms_sum += step_start.elapsed().as_secs_f64() * 1000.0;
-        let tl0 = Instant::now();
-        leg_mode.build_frame(
-            &EvalContext {
-                music_time: t_leg,
-                viewport: vp,
-            },
-            &mut leg_packet,
-        );
-        leg_frame_ms_sum += tl0.elapsed().as_secs_f64() * 1000.0;
-        let lq: usize = leg_packet.layers.iter().map(|l| l.quads.len()).sum();
-        leg_peak_quads = leg_peak_quads.max(lq);
-
-        let step_start = Instant::now();
-        nat_mode.step(
-            &StepContext {
-                music_time: t_nat,
-                judge_time: t_nat,
-                playback_rate: 1.0,
-                viewport: vp,
-            },
-            &[],
-        );
-        nat_step_ms_sum += step_start.elapsed().as_secs_f64() * 1000.0;
-        let tn0 = Instant::now();
-        let st = nat_mode.build_frame_with_stats(
-            &EvalContext {
-                music_time: t_nat,
-                viewport: vp,
-            },
-            &mut nat_packet,
-        )?;
-        let nms = tn0.elapsed().as_secs_f64() * 1000.0;
-        nat_frame_ms_sum += nms;
-        nat_frame_ms_max = nat_frame_ms_max.max(nms);
-        unsupported_clips += st.unsupported_clips;
-        nat_peak_quads = nat_peak_quads.max(st.quad_count);
-        nat_peak_meshes = nat_peak_meshes.max(st.mesh_count);
-    }
-
-    if let Some(abort) = &nat_mode.judge.aborted {
-        return Err(format!(
-            "native judgement aborted at {} ns: {}",
-            abort.time_ns, abort.reason
-        ));
-    }
-    let native_total = nat_mode
-        .compiled
-        .nodes
-        .iter()
-        .filter(|n| n.note.is_some())
-        .count();
-    let native_playable = nat_mode.judge.playable_notes.len();
-    let leg_res = leg_mode.play_result();
-    let nat_res = nat_mode.judge.play_result();
-
-    let mut diag_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for d in &migrated.report.diagnostics {
-        *diag_counts.entry(d.category.clone()).or_insert(0) += 1;
-    }
-
-    let summary = serde_json::json!({
-        "chart_path": chart_path.display().to_string(),
-        "legacy": {
-            "load_ms": leg_load_ms,
-            "lines": leg_mode.chart.lines.len(),
-            "notes_total": leg_mode.chart.notes.len(),
-            "notes_playable": leg_mode.chart.hittable_count,
-            "effects": leg_mode.chart.effects.len(),
-            "videos": leg_mode.chart.videos.len(),
-            "autoplay_score": leg_res.score,
-            "perfect": leg_res.perfect,
-            "miss": leg_res.miss,
-            "avg_step_ms": leg_step_ms_sum / (n_frames + 1) as f64,
-            "avg_frame_build_ms": leg_frame_ms_sum / (n_frames + 1) as f64,
-            "peak_quads": leg_peak_quads,
-        },
-        "migrated_pzc": {
-            "load_and_compile_ms": nat_load_ms,
-            "source_bpm_count": migrated.report.source_bpm_count,
-            "notes_total": native_total,
-            "notes_playable": native_playable,
-            "notes_fake": native_total - native_playable,
-            "effects_total": migrated.report.source_effect_count,
-            "effects_builtin": migrated.report.source_builtin_effect_count,
-            "effects_custom_glsl": migrated.report.source_custom_glsl_count,
-            "videos": migrated.report.source_video_count,
-            "autoplay_base_score": nat_mode.base_score(),
-            "perfect": nat_res.perfect,
-            "miss": nat_res.miss,
-            "avg_step_ms": nat_step_ms_sum / (n_frames + 1) as f64,
-            "avg_frame_build_ms": nat_frame_ms_sum / (n_frames + 1) as f64,
-            "max_frame_build_ms": nat_frame_ms_max,
-            "peak_quads": nat_peak_quads,
-            "peak_meshes": nat_peak_meshes,
-            "skipped_clip_samples": unsupported_clips,
-        },
-        "parity": {
-            "total_notes_equal": leg_mode.chart.notes.len() == native_total,
-            "playable_notes_equal": leg_mode.chart.hittable_count as usize == native_playable,
-            "max_hit_time_diff_ms": max_time_diff_ms,
-            "autoplay_score_equal": leg_res.score as i64 == nat_mode.base_score(),
-            "diagnostic_categories": diag_counts,
-        }
-    });
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
-    );
-    Ok(())
-}

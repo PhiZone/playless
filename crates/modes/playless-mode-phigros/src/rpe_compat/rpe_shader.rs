@@ -515,8 +515,9 @@ fn parse_default_values(
 
 fn is_builtin_varying_decl(trimmed: &str) -> bool {
     let check_name = |decl: &str| {
+        let before_semi = decl.split(';').next().unwrap_or(decl);
         matches!(
-            decl.trim().trim_end_matches(';').split_whitespace().last(),
+            before_semi.trim().split_whitespace().last(),
             Some("uv" | "outTexCoord" | "vTexCoord" | "v_uv")
         )
     };
@@ -534,7 +535,7 @@ fn parse_frag_out_decl(trimmed: &str) -> Option<String> {
         .strip_prefix("out vec4 ")
         .or_else(|| trimmed.strip_prefix("out mediump vec4 "))
         .or_else(|| trimmed.strip_prefix("out highp vec4 "))?;
-    let name = rest.trim().trim_end_matches(';').trim();
+    let name = rest.split(';').next().unwrap_or(rest).trim();
     if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         Some(name.to_string())
     } else {

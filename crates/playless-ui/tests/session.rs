@@ -2,9 +2,15 @@ use playless_core::{CalibrationConfig, HostTime, ManualClock, MusicTime, RealDur
 use playless_gameplay::{ReplayFile, ReplayHeader};
 use playless_input::{InputDeviceId, KeyCode, RawInputEvent, RawInputKind, TimestampedInput};
 use playless_mode_api::{GameMode, ViewportMetrics};
-use playless_mode_phigros::rpe_compat::{PhigrosConfig, PhigrosMode};
+use playless_mode_phigros::rpe_compat::{RpeMigrateOptions, migrate_rpe_to_pzc};
+use playless_mode_phigros::{PhigrosConfig, PhigrosMode};
 use playless_runtime::{Session, SessionAction, SessionPhase};
 use playless_ui::{Overlay, OverlayHit, UiThemeId};
+
+fn mode_from_rpe(json: &str, cfg: PhigrosConfig) -> PhigrosMode {
+    let mig = migrate_rpe_to_pzc(json, None, &RpeMigrateOptions::default()).unwrap();
+    PhigrosMode::from_compiled(mig.compiled, cfg)
+}
 
 type Player = Session<PhigrosMode, ManualClock>;
 fn player(autoplay: bool) -> Player {
@@ -119,12 +125,12 @@ fn countdown_resize_and_immediate_resume_never_reuse_menu_actions() {
 #[test]
 fn replay_retry_rewinds_the_cursor_and_preserves_rate() {
     let mut s = player(false);
-    let at = MusicTime::from_secs_f64(s.mode().chart.notes[0].hit_time_sec);
-    s.load_replay(ReplayFile::from_inputs(
+    let at = MusicTime::from_nanos(s.mode().judge.playable_notes[0].info.at_ns);
+    let mut replay = ReplayFile::from_inputs(
         ReplayHeader {
-            mode_id: "phigros-rpe".into(),
-            mode_semver: "0.3.0".into(),
-            chart_hash: [0; 32],
+            mode_id: "phigros".into(),
+            mode_semver: "1".into(),
+            chart_hash: s.mode().replay_content_hash().unwrap_or([0; 32]),
             playback_rate: 1.25,
             rng_seed: 0,
             calibration_input_offset_ns: 0,
@@ -141,8 +147,10 @@ fn replay_retry_rewinds_the_cursor_and_preserves_rate() {
             kind: key().kind,
         }],
         viewport().physical_px,
-    ))
-    .unwrap();
+    );
+    replay.metadata.format_id = "pzc/1".into();
+    replay.metadata.rule_revision = "phigros/1".into();
+    s.load_replay(replay).unwrap();
     for _ in 0..2 {
         s.clock_mut().set_time(at);
         s.tick(HostTime::ZERO, &[], viewport());
@@ -237,7 +245,7 @@ fn attached_pause_uses_the_transformed_hud_position() {
             "rotateEvents":[{"startTime":[0,0,1],"endTime":[1,0,1],"start":30,"end":30}]
         }]}]
     }"#;
-    let mode = PhigrosMode::from_rpe_json(chart, None, PhigrosConfig::default()).unwrap();
+    let mode = mode_from_rpe(chart, PhigrosConfig::default());
     let mut s = Session::new(
         mode,
         ManualClock::new(MusicTime::ZERO),
@@ -520,15 +528,14 @@ fn phigros_intro_and_outro_match_phizone_spec() {
             }]
         }]
     }"#;
-    let mode = PhigrosMode::from_rpe_json(
+    let mode = mode_from_rpe(
         json,
-        None,
         PhigrosConfig {
             autoplay: true,
+            duration_sec: Some(4.0),
             ..Default::default()
         },
-    )
-    .unwrap();
+    );
     let mut s = Session::new(
         mode,
         ManualClock::new(MusicTime::ZERO),
@@ -575,14 +582,19 @@ fn phigros_intro_and_outro_match_phizone_spec() {
         .unwrap();
     let rest_score_y = 59.5 * ui_scale;
     assert!((score_text.pos[1] - (rest_score_y + expected_upper_dy)).abs() < 0.1);
-    let line_quad = s
+    let line_layer = s
         .frame_packet()
         .layers
         .iter()
         .find(|l| l.sort_key == 2000)
-        .unwrap()
-        .quads[0];
-    assert!((line_quad.color[3] - std::f32::consts::FRAC_PI_4.sin()).abs() < 0.02);
+        .unwrap();
+    let line_alpha = line_layer
+        .quads
+        .first()
+        .map(|q| q.color[3])
+        .or_else(|| line_layer.meshes.first().and_then(|m| m.vertices.first()).map(|v| v.color[3]))
+        .unwrap();
+    assert!((line_alpha - std::f32::consts::FRAC_PI_4.sin()).abs() < 0.02);
 
     // At t = duration: chart does not finish yet; enters 1s outro, pause blocked.
     let dur_ms = (s.mode().duration_sec() * 1000.0).round() as i64;
@@ -607,14 +619,19 @@ fn phigros_intro_and_outro_match_phizone_spec() {
         .find(|t| t.text == "IntroOutro")
         .unwrap();
     assert!((outro_title.pos[1] - (rest_title_y + slide_dist * 0.125)).abs() < 0.1);
-    let outro_line = s
+    let outro_layer = s
         .frame_packet()
         .layers
         .iter()
         .find(|l| l.sort_key == 2000)
-        .unwrap()
-        .quads[0];
-    assert!((outro_line.color[3] - std::f32::consts::FRAC_PI_4.cos()).abs() < 0.02);
+        .unwrap();
+    let outro_alpha = outro_layer
+        .quads
+        .first()
+        .map(|q| q.color[3])
+        .or_else(|| outro_layer.meshes.first().and_then(|m| m.vertices.first()).map(|v| v.color[3]))
+        .unwrap();
+    assert!((outro_alpha - std::f32::consts::FRAC_PI_4.cos()).abs() < 0.02);
 
     // At t = duration + 1s: finishes and transitions to Finished.
     s.clock_mut()
@@ -632,15 +649,14 @@ fn attached_hud_hides_immediately_on_outro_when_displaced() {
             "moveYEvents":[{"startTime":[0,0,1],"endTime":[6,0,1],"start":120,"end":120}]
         }]}]
     }"#;
-    let mode = PhigrosMode::from_rpe_json(
+    let mode = mode_from_rpe(
         chart,
-        None,
         PhigrosConfig {
             autoplay: true,
+            duration_sec: Some(3.0),
             ..Default::default()
         },
-    )
-    .unwrap();
+    );
     let mut s = Session::new(
         mode,
         ManualClock::new(MusicTime::ZERO),
@@ -781,7 +797,7 @@ fn mixed_cjk_metadata_keeps_theme_fonts_and_supports_hot_switching() {
         "BPMList":[{"startTime":[0,0,1],"bpm":120.0}],
         "judgeLineList":[{"notes":[],"eventLayers":[]}]
     }"#;
-    let mode = PhigrosMode::from_rpe_json(chart, None, PhigrosConfig::default()).unwrap();
+    let mode = mode_from_rpe(chart, PhigrosConfig::default());
     let mut s = Session::new(
         mode,
         ManualClock::new(MusicTime::ZERO),
@@ -854,7 +870,7 @@ fn live_recorded_replay_reproduces_exact_timing_and_drag_flick_outcome() {
         ..Default::default()
     };
     let vp = ViewportMetrics::from_physical(2556, 1179);
-    let mode = PhigrosMode::from_rpe_json(chart, None, cfg.clone()).unwrap();
+    let mode = mode_from_rpe(chart, cfg.clone());
     let mut live = Session::new(mode, MonotonicClock::new(MusicTime::ZERO), cal);
     live.play();
     // Anchor clock at host=0 (music=0 -> start_time is -1.0s, let's seek to 0 for clean timing).
@@ -925,7 +941,7 @@ fn live_recorded_replay_reproduces_exact_timing_and_drag_flick_outcome() {
     assert_eq!(decoded.events[0].music_time, MusicTime::from_millis(520));
 
     // Replay at a completely different frame cadence (30 FPS, zero calibration offsets).
-    let replay_mode = PhigrosMode::from_rpe_json(chart, None, cfg).unwrap();
+    let replay_mode = mode_from_rpe(chart, cfg);
     let mut replay_session = Session::new(
         replay_mode,
         ManualClock::new(MusicTime::ZERO),

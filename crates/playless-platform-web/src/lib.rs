@@ -1,6 +1,6 @@
 #[cfg(target_arch = "wasm32")]
 mod web_impl {
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::HashMap;
 
     use playless_assets::TextureData;
     use playless_audio::decode_bytes;
@@ -13,13 +13,16 @@ mod web_impl {
         InputDeviceId, KeyCode, PointerId, PointerPhase, RawInputEvent, RawInputKind,
     };
     use playless_mode_api::{AspectPolicy, AudioTrigger, GameMode, ViewportMetrics};
+    use playless_mode_phigros::pzc::{AssetKind, NodeKindSpec, PhizoneBundle};
     use playless_mode_phigros::rpe_compat::{
-        BackgroundStyle, BundleLoadOptions, PhigrosConfig, PhigrosMode, RpeBundle,
-        VideoRuntimeMeta, apply_background_texture, apply_bundle_assets, hitsound_clip_specs,
+        BundleLoadOptions, RpeBundle, RpeMigrateOptions, migrate_rpe_bundle_to_pzc_bundle,
+        migrate_rpe_to_pzc,
     };
     use playless_mode_phigros::{
-        CUSTOM_HITSOUND_BASE, ChartFlip, PhigrosAssetSink, PhigrosResourcePack,
-        PhigrosTextureSlots, apply_resource_pack,
+        BackgroundStyle, ChartFlip, FAST_FORWARD_MUTE_REAL_LAG_SEC, PhigrosAssetSink,
+        PhigrosConfig, PhigrosMode, PhigrosResourcePack, PhigrosTextureSlots, PzcAssetSink,
+        apply_background_texture, apply_ending_assets, apply_pzc_bundle_assets,
+        apply_resource_pack, pzc_hitsound_clip_specs, sample_pzc_chart_json,
     };
     use playless_render::wgpu;
     use playless_render::{
@@ -71,8 +74,10 @@ mod web_impl {
     struct WebVideoSlot {
         texture_id: u32,
         path: String,
-        meta: VideoRuntimeMeta,
-        track_indices: Vec<usize>,
+        asset_ids: Vec<String>,
+        source_size: [u32; 2],
+        duration_sec: Option<f64>,
+        ready: bool,
     }
 
     #[wasm_bindgen]
@@ -90,8 +95,11 @@ mod web_impl {
         bg_blur: f32,
         bg_luminance: f32,
         pack_name: String,
-        pack_named_fonts: HashMap<String, FontId>,
         bundle_audio: Option<(String, Vec<u8>)>,
+        pzc_bundle: Option<PhizoneBundle>,
+        source_asset_map: HashMap<String, String>,
+        diagnostics: Vec<String>,
+        aspect_code: u32,
         chart_json: String,
         extra_json: Option<String>,
         audio_context: Option<AudioContext>,
@@ -116,7 +124,6 @@ mod web_impl {
         music_volume: f32,
         audio_active: bool,
         _media_source: Option<web_sys::MediaElementAudioSourceNode>,
-        bundle_hitsounds: BTreeMap<String, Vec<u8>>,
         video_generation: u64,
         video_seek_seq: u64,
         video_slots: Vec<WebVideoSlot>,
@@ -152,6 +159,34 @@ mod web_impl {
         }
     }
 
+    impl PzcAssetSink for WebAssetSink<'_> {
+        fn register_texture(&mut self, id: DrawTextureId, data: &TextureData) {
+            self.renderer
+                .register_texture(self.device, self.queue, TextureId(id.0), data);
+        }
+
+        fn register_truetype_font(
+            &mut self,
+            id: FontId,
+            font_files: Vec<Vec<u8>>,
+        ) -> Result<(), String> {
+            self.renderer.register_truetype_font(
+                self.device,
+                self.queue,
+                playless_render::FontId(id.0),
+                font_files,
+            )
+        }
+
+        fn register_shader(&mut self, id: ShaderId, fragment_wgsl: &str) -> Result<(), String> {
+            self.renderer.register_post_fx_shader(
+                self.device,
+                playless_render::ShaderId(id.0),
+                fragment_wgsl,
+            )
+        }
+    }
+
     #[wasm_bindgen]
     impl PlaylessWebViewer {
         pub async fn create(canvas: HtmlCanvasElement) -> Result<PlaylessWebViewer, JsValue> {
@@ -173,14 +208,12 @@ mod web_impl {
             for warning in &report.warnings {
                 eprintln!("Warning: {warning}");
             }
-            let pack_named_fonts = report.named_fonts;
-            let mode = PhigrosMode::new_sample(PhigrosConfig {
+            let mut mode_cfg = PhigrosConfig {
                 autoplay: true,
-                aspect_policy: AspectPolicy::Fill,
-                named_fonts: pack_named_fonts.clone(),
-                skin: pack.skin_metrics(),
                 ..Default::default()
-            });
+            };
+            mode_cfg.render.skin = pack.skin_metrics();
+            let mode = PhigrosMode::new_sample(mode_cfg);
             let audio_context = match AudioContext::new() {
                 Ok(ctx) => Some(ctx),
                 Err(error) => {
@@ -194,7 +227,7 @@ mod web_impl {
                 .unwrap_or(0.0);
             let calibration = CalibrationConfig {
                 audio_latency: RealDuration::from_secs_f64(audio_latency_sec),
-                chart_offset: RealDuration::from_secs_f64(-mode.chart.meta.offset_ms / 1000.0),
+                chart_offset: RealDuration::ZERO,
                 ..Default::default()
             };
             let mut session = Session::new(mode, MediaClock::new(MusicTime::ZERO), calibration);
@@ -216,8 +249,11 @@ mod web_impl {
                 bg_blur: 1.0,
                 bg_luminance: 0.3,
                 pack_name,
-                pack_named_fonts,
                 bundle_audio: None,
+                pzc_bundle: None,
+                source_asset_map: HashMap::new(),
+                diagnostics: Vec::new(),
+                aspect_code: 0,
                 chart_json: String::new(),
                 extra_json: None,
                 audio_context,
@@ -242,7 +278,6 @@ mod web_impl {
                 music_volume: 1.0,
                 audio_active: false,
                 _media_source: None,
-                bundle_hitsounds: BTreeMap::new(),
                 video_generation: 0,
                 video_seek_seq: 0,
                 video_slots: Vec::new(),
@@ -297,9 +332,7 @@ mod web_impl {
                 eprintln!("Warning: {warning}");
             }
             let mode = self.session.mode_mut();
-            mode.config.named_fonts = report.named_fonts.clone();
-            mode.config.skin = pack.skin_metrics();
-            self.pack_named_fonts = report.named_fonts;
+            mode.config.render.skin = pack.skin_metrics();
             self.pack_name = pack.meta.name.clone();
             self.pack = pack;
             self.rebuild_hitsound_bank();
@@ -330,15 +363,27 @@ mod web_impl {
             self.video_generation = self.video_generation.wrapping_add(1);
             self.video_seek_seq = self.video_seek_seq.wrapping_add(1);
             let mode = self.session.mode_mut();
-            mode.config.video_states.clear();
-            mode.config
-                .video_states
-                .resize(mode.chart.videos.len(), VideoRuntimeMeta::default());
+            mode.asset_bindings_mut().videos.clear();
+            mode.asset_bindings_mut().video_durations.clear();
 
             let mut by_path: HashMap<String, usize> = HashMap::new();
-            let videos = mode.chart.videos.clone();
-            for (ti, v) in videos.iter().enumerate() {
-                let key = v.path.to_ascii_lowercase();
+            let assets: Vec<(String, String)> = mode
+                .compiled
+                .project
+                .assets
+                .iter()
+                .filter(|(_, spec)| spec.kind == AssetKind::Video)
+                .map(|(aid, spec)| {
+                    let orig = self
+                        .source_asset_map
+                        .get(&spec.path)
+                        .cloned()
+                        .unwrap_or_else(|| spec.path.clone());
+                    (aid.clone(), orig)
+                })
+                .collect();
+            for (aid, path) in assets {
+                let key = path.to_ascii_lowercase();
                 let idx = if let Some(&existing) = by_path.get(&key) {
                     existing
                 } else {
@@ -346,20 +391,16 @@ mod web_impl {
                     let tid = PhigrosTextureSlots::VIDEO_BASE + next as u32;
                     self.video_slots.push(WebVideoSlot {
                         texture_id: tid,
-                        path: v.path.clone(),
-                        meta: VideoRuntimeMeta {
-                            texture_id: DrawTextureId(tid),
-                            source_size: [0, 0],
-                            duration_sec: None,
-                            ready: false,
-                        },
-                        track_indices: Vec::new(),
+                        path,
+                        asset_ids: Vec::new(),
+                        source_size: [0, 0],
+                        duration_sec: None,
+                        ready: false,
                     });
                     by_path.insert(key, next);
                     next
                 };
-                self.video_slots[idx].track_indices.push(ti);
-                mode.config.video_states[ti] = self.video_slots[idx].meta;
+                self.video_slots[idx].asset_ids.push(aid);
             }
         }
 
@@ -370,17 +411,27 @@ mod web_impl {
                 .iter()
                 .enumerate()
                 .map(|(i, slot)| {
-                    let first_start = slot
-                        .track_indices
-                        .first()
-                        .and_then(|&ti| mode.chart.videos.get(ti))
-                        .map(|v| v.start_sec)
-                        .unwrap_or(0.0);
+                    let first_start = mode
+                        .compiled
+                        .nodes
+                        .iter()
+                        .filter_map(|cn| {
+                            let src = match &mode.compiled.project.nodes[cn.idx].kind {
+                                NodeKindSpec::Video { source, .. } => source,
+                                _ => return None,
+                            };
+                            if slot.asset_ids.iter().any(|id| id == src) {
+                                cn.start_ns.map(|ns| ns as f64 * 1e-9)
+                            } else {
+                                None
+                            }
+                        })
+                        .fold(f64::INFINITY, f64::min);
                     serde_json::json!({
                         "index": i,
                         "texture_id": slot.texture_id,
                         "path": slot.path,
-                        "start_sec": first_start,
+                        "start_sec": if first_start.is_finite() { first_start } else { 0.0 },
                     })
                 })
                 .collect();
@@ -392,41 +443,32 @@ mod web_impl {
         }
 
         pub fn video_sync_state_json(&self) -> String {
-            let chart_sec = self.session.render_time().as_secs_f64();
+            let render_ns = self.session.render_time().as_nanos();
             let mode = self.session.mode();
+            let mut durations: HashMap<String, f64> = HashMap::new();
+            for slot in &self.video_slots {
+                if let Some(d) = slot.duration_sec {
+                    for aid in &slot.asset_ids {
+                        durations.insert(aid.clone(), d);
+                    }
+                }
+            }
+            let active_pairs = mode.active_video_timestamps(render_ns, &durations);
             let videos: Vec<serde_json::Value> = self
                 .video_slots
                 .iter()
                 .enumerate()
                 .map(|(i, slot)| {
-                    let mut active = false;
-                    let mut target_ms = 0.0_f64;
-                    let mut found_upcoming = false;
-                    for &ti in &slot.track_indices {
-                        let Some(v) = mode.chart.videos.get(ti) else {
-                            continue;
-                        };
-                        let in_window = chart_sec >= 0.0
-                            && chart_sec >= v.start_sec
-                            && slot
-                                .meta
-                                .duration_sec
-                                .is_none_or(|d| chart_sec < v.start_sec + d);
-                        if in_window {
-                            active = true;
-                            target_ms = (chart_sec - v.start_sec) * 1000.0;
-                            break;
-                        }
-                        if chart_sec < v.start_sec {
-                            found_upcoming = true;
-                        }
-                    }
-                    if !active && !found_upcoming && chart_sec >= 0.0 {
-                        target_ms = slot.meta.duration_sec.unwrap_or(0.0) * 1000.0;
-                    }
+                    let found = active_pairs
+                        .iter()
+                        .find(|(aid, _)| slot.asset_ids.iter().any(|id| id == aid));
+                    let (active, target_ms) = match found {
+                        Some((_, sec)) => (true, (sec * 1000.0).max(0.0)),
+                        None => (false, 0.0),
+                    };
                     serde_json::json!({
                         "index": i,
-                        "target_ms": target_ms.max(0.0),
+                        "target_ms": target_ms,
                         "active": active,
                     })
                 })
@@ -458,15 +500,23 @@ mod web_impl {
             };
             let dur_sec =
                 (duration_ms.is_finite() && duration_ms > 0.0).then_some(duration_ms / 1000.0);
-            slot.meta.source_size = [width, height];
-            slot.meta.duration_sec = dur_sec;
-            slot.meta.ready = ready && width > 0 && height > 0;
-            let meta = slot.meta;
-            let indices = slot.track_indices.clone();
-            let states = &mut self.session.mode_mut().config.video_states;
-            for ti in indices {
-                if let Some(dst) = states.get_mut(ti) {
-                    *dst = meta;
+            slot.source_size = [width, height];
+            slot.duration_sec = dur_sec;
+            slot.ready = ready && width > 0 && height > 0;
+            let tid = DrawTextureId(slot.texture_id);
+            let is_ready = slot.ready;
+            let aids = slot.asset_ids.clone();
+            let bindings = self.session.mode_mut().asset_bindings_mut();
+            for aid in aids {
+                if is_ready {
+                    bindings.videos.insert(aid.clone(), (tid, [width, height]));
+                } else {
+                    bindings.videos.remove(&aid);
+                }
+                if let Some(d) = dur_sec {
+                    bindings.video_durations.insert(aid, d);
+                } else {
+                    bindings.video_durations.remove(&aid);
                 }
             }
         }
@@ -517,16 +567,14 @@ mod web_impl {
                 },
             );
             let slot = &mut self.video_slots[index as usize];
-            if !slot.meta.ready || slot.meta.source_size != [w, h] {
-                slot.meta.source_size = [w, h];
-                slot.meta.ready = true;
-                let meta = slot.meta;
-                let indices = slot.track_indices.clone();
-                let states = &mut self.session.mode_mut().config.video_states;
-                for ti in indices {
-                    if let Some(dst) = states.get_mut(ti) {
-                        *dst = meta;
-                    }
+            if !slot.ready || slot.source_size != [w, h] {
+                slot.source_size = [w, h];
+                slot.ready = true;
+                let draw_tid = DrawTextureId(slot.texture_id);
+                let aids = slot.asset_ids.clone();
+                let videos = &mut self.session.mode_mut().asset_bindings_mut().videos;
+                for aid in aids {
+                    videos.insert(aid, (draw_tid, [w, h]));
                 }
             }
             true
@@ -535,7 +583,7 @@ mod web_impl {
         fn reset_chart_mode(&mut self, new_mode: PhigrosMode) {
             self.stop_voices();
             let mut cal = self.session.calibration();
-            cal.chart_offset = RealDuration::from_secs_f64(-new_mode.chart.meta.offset_ms / 1000.0);
+            cal.chart_offset = RealDuration::ZERO;
             self.session.set_calibration(cal);
             let rate = self.session.rate();
             self.session.replace_mode(new_mode);
@@ -552,12 +600,27 @@ mod web_impl {
             chart_json: &str,
             extra_json: Option<String>,
         ) -> Result<String, JsValue> {
+            let mig = migrate_rpe_to_pzc(
+                chart_json,
+                extra_json.as_deref(),
+                &RpeMigrateOptions::default(),
+            )
+            .map_err(|e| JsValue::from_str(&e.0))?;
             let mut cfg = self.session.mode().config.clone();
-            cfg.reset_loaded_assets(self.pack_named_fonts.clone());
-            let new_mode = PhigrosMode::from_rpe_json(chart_json, extra_json.as_deref(), cfg)
-                .map_err(|e| JsValue::from_str(&e.0))?;
+            cfg.render.assets = Default::default();
+            cfg.render.has_background_texture = false;
+            cfg.render.has_outer_background_texture = false;
+            cfg.duration_sec = None;
+            let new_mode = PhigrosMode::from_compiled(mig.compiled, cfg);
+            self.pzc_bundle = None;
+            self.source_asset_map = mig.source_asset_map.into_iter().collect();
+            self.diagnostics = mig
+                .report
+                .diagnostics
+                .into_iter()
+                .map(|d| format!("[{:?}] {}: {}", d.severity, d.pointer, d.message))
+                .collect();
             self.reset_chart_mode(new_mode);
-            self.bundle_hitsounds.clear();
             self.chart_json = chart_json.to_string();
             self.extra_json = extra_json;
             self.rebuild_hitsound_bank();
@@ -566,7 +629,7 @@ mod web_impl {
         }
 
         pub fn load_pez_zip(&mut self, bytes: &[u8]) -> Result<String, JsValue> {
-            let bundle = RpeBundle::from_zip_bytes(
+            let rpe = RpeBundle::from_zip_bytes(
                 bytes,
                 &BundleLoadOptions {
                     chart_entry: None,
@@ -574,43 +637,64 @@ mod web_impl {
                 },
             )
             .map_err(|e| JsValue::from_str(&e.0))?;
+            let (pzc_bundle, mig) = migrate_rpe_bundle_to_pzc_bundle(
+                &rpe,
+                &RpeMigrateOptions::default(),
+                None,
+                false,
+            )
+            .map_err(|e| JsValue::from_str(&e.0))?;
             let mut cfg = self.session.mode().config.clone();
-            cfg.reset_loaded_assets(self.pack_named_fonts.clone());
+            cfg.render.assets = Default::default();
+            cfg.render.has_background_texture = false;
+            cfg.render.has_outer_background_texture = false;
+            cfg.render.bg_blur = self.bg_blur;
+            cfg.render.bg_luminance = self.bg_luminance;
+            cfg.duration_sec = None;
             let new_mode =
-                PhigrosMode::from_rpe_json(&bundle.chart_json, bundle.extra_json.as_deref(), cfg)
-                    .map_err(|e| JsValue::from_str(&e.0))?;
+                PhigrosMode::from_bundle(&pzc_bundle, cfg).map_err(|e| JsValue::from_str(&e.0))?;
+            self.source_asset_map = mig.source_asset_map.into_iter().collect();
+            self.diagnostics = mig
+                .report
+                .diagnostics
+                .into_iter()
+                .map(|d| format!("[{:?}] {}: {}", d.severity, d.pointer, d.message))
+                .collect();
             self.reset_chart_mode(new_mode);
-            self.bundle_hitsounds = bundle.custom_hitsounds.clone();
-            self.chart_json = bundle.chart_json.clone();
-            self.extra_json = bundle.extra_json.clone();
-            self.raw_bg = bundle
-                .illustration
-                .as_ref()
-                .and_then(|(_, bytes)| TextureData::from_image_bytes(bytes).ok());
-            self.bundle_audio = bundle.audio.clone();
-            if let Some((name, bytes)) = &bundle.audio
+            self.chart_json = rpe.chart_json.clone();
+            self.extra_json = rpe.extra_json.clone();
+            self.raw_bg = pzc_bundle
+                .project
+                .meta
+                .cover
+                .as_deref()
+                .and_then(|cid| pzc_bundle.project.assets.get(cid))
+                .and_then(|a| pzc_bundle.files.get(&a.path))
+                .and_then(|img| TextureData::from_image_bytes(img).ok());
+            self.bundle_audio = rpe.audio.clone();
+            if let Some((name, bytes)) = &rpe.audio
                 && let Some(ext) = std::path::Path::new(name)
                     .extension()
                     .and_then(|e| e.to_str())
                 && let Ok(pcm) = decode_bytes(bytes.clone(), Some(ext), None)
             {
+                self.session
+                    .mode_mut()
+                    .set_duration_sec(pcm.duration().as_secs_f64().max(0.5));
                 self.overlay.set_song(&pcm.samples, pcm.channels as usize);
             }
-            let style = BackgroundStyle {
-                blur: self.bg_blur,
-                luminance: self.bg_luminance,
-            };
             let report = {
                 let mut sink = WebAssetSink {
                     device: &self.device,
                     queue: &self.queue,
                     renderer: &mut self.renderer,
                 };
-                apply_bundle_assets(&bundle, self.session.mode_mut(), &mut sink, style)
+                apply_pzc_bundle_assets(&pzc_bundle, self.session.mode_mut(), &mut sink)
             };
             for warning in report.warnings {
                 eprintln!("Warning: {warning}");
             }
+            self.pzc_bundle = Some(pzc_bundle);
             self.rebuild_hitsound_bank();
             self.render_at(0.0)?;
             Ok(self.telemetry_json())
@@ -660,59 +744,58 @@ mod web_impl {
         }
 
         pub fn set_chart_flip(&mut self, mask: u8) {
-            self.session.mode_mut().config.chart_flip = ChartFlip::from_mask(mask);
+            self.session.mode_mut().set_flip(ChartFlip::from_mask(mask));
             if !self.session.is_playing() {
                 let _ = self.render_current();
             }
         }
 
         pub fn set_meta_overrides(&mut self, title: Option<String>, level: Option<String>) {
-            let meta = &mut self.session.mode_mut().chart.meta;
-            if meta.name.trim().is_empty()
+            let meta = &mut self.session.mode_mut().compiled.project.meta;
+            if meta.title.as_deref().unwrap_or("").trim().is_empty()
                 && let Some(t) = title
                 && !t.trim().is_empty()
             {
-                meta.name = t;
+                meta.title = Some(t);
             }
-            if meta.level.trim().is_empty()
+            if meta.level.as_deref().unwrap_or("").trim().is_empty()
                 && let Some(l) = level
                 && !l.trim().is_empty()
             {
-                meta.level = l;
+                meta.level = Some(l);
             }
             let _ = self.render_current();
         }
 
         pub fn set_note_scale(&mut self, scale: f32) {
-            self.session.mode_mut().config.note_scale = scale.clamp(0.25, 2.5);
+            self.session.mode_mut().config.render.user_note_scale = scale.clamp(0.25, 2.5);
             if !self.session.is_playing() {
                 let _ = self.render_current();
             }
         }
 
-        pub fn set_line_thickness(&mut self, thickness: f32) {
-            self.session.mode_mut().config.line_thickness = thickness.clamp(0.1, 4.0);
+        pub fn set_line_thickness(&mut self, _thickness: f32) {
             if !self.session.is_playing() {
                 let _ = self.render_current();
             }
         }
 
         pub fn set_fc_ap_indicator(&mut self, enabled: bool) {
-            self.session.mode_mut().config.fc_ap_indicator = enabled;
+            self.session.mode_mut().config.render.fc_ap_indicator = enabled;
             if !self.session.is_playing() {
                 let _ = self.render_current();
             }
         }
 
         pub fn set_simultaneous_note_hint(&mut self, enabled: bool) {
-            self.session.mode_mut().config.simultaneous_note_hint = enabled;
+            self.session.mode_mut().config.render.simultaneous_note_hint = enabled;
             if !self.session.is_playing() {
                 let _ = self.render_current();
             }
         }
 
         pub fn set_hide_score_subline(&mut self, hide: bool) {
-            self.session.mode_mut().config.hide_score_subline = hide;
+            self.session.mode_mut().config.render.hide_score_subline = hide;
             if !self.session.is_playing() {
                 let _ = self.render_current();
             }
@@ -721,9 +804,7 @@ mod web_impl {
         pub fn set_dpi(&mut self, dpi: f32) {
             let clamped = dpi.clamp(72.0, 640.0);
             self.dpi_override = Some(clamped);
-            let mode = self.session.mode_mut();
-            mode.config.dpi = clamped;
-            mode.judge.dpi = clamped;
+            self.session.mode_mut().set_dpi(clamped as f64);
             if !self.session.is_playing() {
                 let _ = self.render_current();
             }
@@ -797,13 +878,20 @@ mod web_impl {
         pub fn load_replay_bytes(&mut self, bytes: &[u8]) -> Result<String, JsValue> {
             let replay = ReplayFile::decode_bytes(bytes)
                 .map_err(|e| JsValue::from_str(&format!("invalid replay file: {e}")))?;
-            let chart = if self.chart_json.is_empty() {
-                playless_mode_phigros::rpe_compat::sample_rpe_chart_json()
-            } else {
-                &self.chart_json
-            };
+            let chart_hash = self
+                .pzc_bundle
+                .as_ref()
+                .map(|b| b.content_hash)
+                .unwrap_or_else(|| {
+                    let chart = if self.chart_json.is_empty() {
+                        sample_pzc_chart_json()
+                    } else {
+                        &self.chart_json
+                    };
+                    compute_chart_hash(chart.as_bytes())
+                });
             replay
-                .validate_for(self.session.mode(), compute_chart_hash(chart.as_bytes()))
+                .validate_for(self.session.mode(), chart_hash)
                 .map_err(|e| JsValue::from_str(&e.0))?;
             self.command("exit", 0.);
             self.session.mode_mut().set_autoplay(false);
@@ -814,13 +902,12 @@ mod web_impl {
                     && let Some(replay_dpi) = replay.header.dpi
                 {
                     let clamped = replay_dpi.clamp(72.0, 640.0);
-                    mode.config.dpi = clamped;
-                    mode.judge.dpi = clamped;
+                    mode.set_dpi(clamped as f64);
                 }
                 mode.set_challenge_mode(replay.header.challenge_mode);
-                mode.config.chart_flip = ChartFlip::from_mask(replay.header.flip_mask);
-                mode.set_aspect_policy(aspect_policy_from_code(replay.header.aspect_mode));
+                mode.set_flip(ChartFlip::from_mask(replay.header.flip_mask));
             }
+            self.aspect_code = replay.header.aspect_mode;
             self.session
                 .load_replay(replay)
                 .map_err(|e| JsValue::from_str(&e.0))?;
@@ -843,20 +930,25 @@ mod web_impl {
             if self.session.recorded_event_count() == 0 {
                 return Err(JsValue::from_str("no recorded inputs in current attempt"));
             }
-            let chart_bytes = if self.chart_json.is_empty() {
-                playless_mode_phigros::rpe_compat::sample_rpe_chart_json().as_bytes()
-            } else {
-                self.chart_json.as_bytes()
-            };
-            let chart_hash = compute_chart_hash(chart_bytes);
+            let chart_hash = self
+                .pzc_bundle
+                .as_ref()
+                .map(|b| b.content_hash)
+                .unwrap_or_else(|| {
+                    let chart_bytes = if self.chart_json.is_empty() {
+                        sample_pzc_chart_json().as_bytes()
+                    } else {
+                        self.chart_json.as_bytes()
+                    };
+                    compute_chart_hash(chart_bytes)
+                });
             let mode = self.session.mode();
-            let aspect_code = aspect_code_from_policy(mode.config.aspect_policy);
             let replay = self.session.build_replay(
                 chart_hash,
-                Some(mode.judge.dpi),
+                Some(mode.judge.dpi as f32),
                 mode.config.challenge_mode,
-                mode.config.chart_flip.to_mask(),
-                aspect_code,
+                mode.config.flip.to_mask(),
+                self.aspect_code,
             );
             replay.encode_bytes().map_err(|e| JsValue::from_str(&e.0))
         }
@@ -880,9 +972,7 @@ mod web_impl {
             self.safe_area = [top, right, bottom, left];
             if self.dpi_override.is_none() {
                 let dpi = (96.0 * self.scale_factor).clamp(72.0, 640.0);
-                let mode = self.session.mode_mut();
-                mode.config.dpi = dpi;
-                mode.judge.dpi = dpi;
+                self.session.mode_mut().set_dpi(dpi as f64);
             }
         }
 
@@ -1027,9 +1117,7 @@ mod web_impl {
 
         pub fn seek_ms(&mut self, time_ms: f64) {
             self.stop_voices();
-            let max_ms = (self.session.mode().duration_sec() * 1000.0
-                + self.session.mode().chart.meta.offset_ms)
-                .max(0.);
+            let max_ms = (self.session.mode().duration_sec() * 1000.0).max(0.);
             let clamped = time_ms.clamp(0.0, max_ms);
             self.pending_inputs.clear();
             self.pending_external_time_ms = None;
@@ -1079,7 +1167,7 @@ mod web_impl {
 
         pub fn set_aspect_mode(&mut self, mode: &str) -> Result<(), JsValue> {
             let policy = AspectPolicy::parse(mode).map_err(|e| JsValue::from_str(&e))?;
-            self.session.mode_mut().set_aspect_policy(policy);
+            self.aspect_code = aspect_code_from_policy(policy);
             if !self.session.is_playing() {
                 self.render_current()?;
             }
@@ -1131,9 +1219,7 @@ mod web_impl {
         }
 
         pub fn render_at(&mut self, time_ms: f64) -> Result<(), JsValue> {
-            let max_ms = (self.session.mode().duration_sec() * 1000.0
-                + self.session.mode().chart.meta.offset_ms)
-                .max(0.);
+            let max_ms = (self.session.mode().duration_sec() * 1000.0).max(0.);
             let clamped = time_ms.clamp(0.0, max_ms);
             let target = MusicTime::from_millis_f64(clamped);
             let target_chart = self.session.calibration().render_time(target);
@@ -1197,26 +1283,25 @@ mod web_impl {
             let beat = mode.timeline().beat_at(m_time, Continuity::Right).as_f64();
             let bpm = mode.timeline().tempo_map().bpm_at_time(m_time);
             let (p, g, b, m) = mode.counts();
-            let meta = mode.chart_meta();
             let dto = TelemetryDto {
                 phase: self.session.phase().as_str(),
                 media_ms: self.session.media_time().as_millis_f64(),
                 transport_ms: self.session.raw_media_time().as_millis_f64(),
                 rate: self.session.rate(),
                 time_ms: m_time.as_secs_f64() * 1000.0,
-                duration_ms: (mode.duration_sec() * 1000.0 + meta.offset_ms).max(0.),
+                duration_ms: (mode.duration_sec() * 1000.0).max(0.),
                 beat,
                 bpm,
                 score: mode.score(),
                 display_score: self
                     .session
                     .result()
-                    .map_or_else(|| mode.judge.display_score_u32(), |r| r.score),
+                    .map_or_else(|| mode.display_score(), |r| r.score),
                 accuracy: mode.accuracy(),
-                std_dev_ms: mode.judge.display_std_dev_ms(),
+                std_dev_ms: mode.std_dev_ms(),
                 combo: mode.combo(),
                 max_combo: mode.max_combo(),
-                rank: mode.play_result().rank.as_str(),
+                rank: mode.rank().as_str(),
                 perfect: p,
                 good: g,
                 bad: b,
@@ -1229,29 +1314,28 @@ mod web_impl {
                 recorded_events: self.recorded_event_count(),
                 finished: self.session.is_finished(),
                 pack_name: &self.pack_name,
-                title: &meta.name,
-                composer: &meta.composer,
-                charter: &meta.charter,
-                level: &meta.level,
-                diagnostics: &mode.chart.diagnostics,
+                title: mode.title(),
+                composer: mode.artist(),
+                charter: mode.charter(),
+                level: mode.level(),
+                diagnostics: &self.diagnostics,
             };
             serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
         }
 
         fn rebuild_hitsound_bank(&mut self) {
             self.stop_voices();
-            let mut specs = hitsound_clip_specs(
+            let mut specs = pzc_hitsound_clip_specs(
                 &self.pack.hitsounds,
-                Some(&self.bundle_hitsounds),
-                &self.session.mode().chart,
+                self.pzc_bundle.as_ref(),
+                self.session.mode_mut(),
             );
-            let ending_base = specs.len() as u32;
             let mut sink = WebAssetSink {
                 device: &self.device,
                 queue: &self.queue,
                 renderer: &mut self.renderer,
             };
-            specs.extend(playless_mode_phigros::rpe_compat::apply_ending_assets(
+            specs.extend(apply_ending_assets(
                 &self.pack,
                 &mut sink,
                 self.session.mode_mut(),
@@ -1259,13 +1343,7 @@ mod web_impl {
             let ending = &self.session.mode().config.ending;
             self.ending_music_id = ending.music;
             self.ending_loop_sec = ending.loop_sec;
-            self.session
-                .mode_mut()
-                .config
-                .loaded_custom_hitsounds
-                .clear();
             let mut buffers = HashMap::new();
-            let mut loaded = std::collections::HashSet::new();
             if let Some(context) = self.audio_context.as_ref() {
                 let sample_rate = context.sample_rate().round().max(1.0) as u32;
                 for spec in specs {
@@ -1309,25 +1387,17 @@ mod web_impl {
                             {
                                 continue;
                             }
-                            if (CUSTOM_HITSOUND_BASE..ending_base).contains(&spec.id) {
-                                loaded.insert(spec.id);
-                            }
                             buffers.insert(spec.id, buffer);
                         }
                         Err(error) => {
                             let message =
                                 format!("failed to decode hitsound `{}`: {error}", spec.name);
-                            if spec.id < CUSTOM_HITSOUND_BASE {
-                                eprintln!("Warning: {message}");
-                            } else {
-                                eprintln!("Warning: {message}; using default");
-                            }
+                            eprintln!("Warning: {message}");
                         }
                     }
                 }
             }
             self.hitsound_buffers = buffers;
-            self.session.mode_mut().config.loaded_custom_hitsounds = loaded;
         }
 
         fn stop_voices(&mut self) {
@@ -1421,11 +1491,9 @@ mod web_impl {
             };
             let min_audio = MusicTime(
                 raw_audio.0
-                    - RealDuration::from_secs_f64(
-                        playless_mode_phigros::rpe_compat::judge::FAST_FORWARD_MUTE_REAL_LAG_SEC,
-                    )
-                    .scale_f64(rate)
-                    .0,
+                    - RealDuration::from_secs_f64(FAST_FORWARD_MUTE_REAL_LAG_SEC)
+                        .scale_f64(rate)
+                        .0,
             );
             let clamped_start = if start_audio < min_audio {
                 min_audio
@@ -1682,16 +1750,6 @@ mod web_impl {
         surface.configure(&device, &config);
 
         Ok((surface, device, queue, config, report_json))
-    }
-
-    fn aspect_policy_from_code(code: u32) -> AspectPolicy {
-        match code {
-            1 => AspectPolicy::FixedAspect(16.0 / 9.0),
-            2 => AspectPolicy::FixedAspect(3.0 / 2.0),
-            3 => AspectPolicy::FixedAspect(4.0 / 3.0),
-            4 => AspectPolicy::FixedAspect(1.0),
-            _ => AspectPolicy::Fill,
-        }
     }
 
     fn aspect_code_from_policy(policy: AspectPolicy) -> u32 {

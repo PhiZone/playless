@@ -5,6 +5,8 @@ pub const LAYER_BG_OUTER: u32 = 1;
 pub const LAYER_STAGE: u32 = 0;
 
 pub const SORT_BG_OUTER: i32 = i32::MIN;
+/// Stage background depth (`z = 0`).
+pub const SORT_BG: i32 = 0;
 /// Canonical PhiZone HUD element depths (shared with `targetRange` selection semantics).
 pub const HUD_DEPTH_PAUSE: f32 = 8.0;
 pub const HUD_DEPTH_COMBO_NUMBER: f32 = 9.0;

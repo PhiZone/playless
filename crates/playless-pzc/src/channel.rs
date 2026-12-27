@@ -399,17 +399,18 @@ pub fn eval_continuous_track_sided<T: Interpolatable>(
     x: f64,
     left_limit: bool,
 ) -> Result<T, String> {
+    const KNOT_EPS: f64 = 1e-8;
     let keys = &track.keys;
     debug_assert!(!keys.is_empty());
     let first_x = keys[0].at.as_f64();
-    if x < first_x || (x == first_x && !left_limit) {
+    if x < first_x - KNOT_EPS || ((x - first_x).abs() <= KNOT_EPS && !left_limit) {
         return Ok(keys[0].value.clone());
     }
     let last_x = keys[keys.len() - 1].at.as_f64();
-    if x > last_x {
+    if x > last_x + KNOT_EPS {
         return Ok(keys[keys.len() - 1].value.clone());
     }
-    if x == last_x {
+    if (x - last_x).abs() <= KNOT_EPS {
         if left_limit && keys.len() >= 2 {
             let prev = &keys[keys.len() - 2];
             if matches!(prev.ease, Some(Ease::Step)) {
@@ -423,11 +424,11 @@ pub fn eval_continuous_track_sided<T: Interpolatable>(
         return Ok(keys[keys.len() - 1].value.clone());
     }
 
-    // Find segment [keys[i], keys[i+1]) containing x.
+    // Find segment [keys[i], keys[i+1]) containing x, snapping within IEEE-754 beat/second roundtrip noise.
     let mut idx = keys
-        .partition_point(|k| k.at.as_f64() <= x)
+        .partition_point(|k| k.at.as_f64() <= x + KNOT_EPS)
         .saturating_sub(1);
-    if left_limit && idx > 0 && keys[idx].at.as_f64() == x {
+    if left_limit && idx > 0 && (keys[idx].at.as_f64() - x).abs() <= KNOT_EPS {
         idx -= 1;
         let left = &keys[idx];
         let right = &keys[idx + 1];
@@ -438,6 +439,9 @@ pub fn eval_continuous_track_sided<T: Interpolatable>(
             .incoming
             .clone()
             .unwrap_or_else(|| right.value.clone()));
+    }
+    if idx + 1 >= keys.len() {
+        return Ok(keys[keys.len() - 1].value.clone());
     }
 
     let left = &keys[idx];
@@ -459,13 +463,14 @@ pub fn eval_continuous_track_sided<T: Interpolatable>(
 
 /// Evaluates a discrete (step-only) keyframe track.
 pub fn eval_discrete_track<T: Clone>(track: &Track<T>, x: f64) -> T {
+    const KNOT_EPS: f64 = 1e-8;
     let keys = &track.keys;
     debug_assert!(!keys.is_empty());
-    if x < keys[0].at.as_f64() {
+    if x < keys[0].at.as_f64() - KNOT_EPS {
         return keys[0].value.clone();
     }
     let idx = keys
-        .partition_point(|k| k.at.as_f64() <= x)
+        .partition_point(|k| k.at.as_f64() <= x + KNOT_EPS)
         .saturating_sub(1);
     keys[idx].value.clone()
 }
@@ -1085,8 +1090,15 @@ where
     let left = (0.5 * h / 6.0) * (va + 4.0 * vml + vm);
     let right = (0.5 * h / 6.0) * (vm + 4.0 * vmr + vb);
     let err = (left + right - whole).abs() / 15.0;
+    // Also verify the stored degree-2 quadratic interpolant P(s) through (va, vm, vb)
+    // matches the interior sample points at s=0.25 and s=0.75. Simpson's rule is exact
+    // for all cubics and odd-symmetric S-curves (e.g. easeInOutQuad/Cubic/Sine), so
+    // `left + right - whole` vanishes even when P(s) deviates sharply inside (a, b).
+    let p_ml = 0.375 * va + 0.75 * vm - 0.125 * vb;
+    let p_mr = -0.125 * va + 0.75 * vm + 0.375 * vb;
+    let quad_err = h * (vml - p_ml).abs().max((vmr - p_mr).abs());
 
-    if err <= 1e-6 || depth >= 12 || h <= 1e-6 {
+    if (err <= 1e-6 && quad_err <= 1e-4) || depth >= 12 || h <= 1e-6 {
         let acc = *prefix.last().unwrap() + whole;
         knots.push(b);
         prefix.push(acc);
@@ -1137,9 +1149,7 @@ pub fn collect_track_knots_for_scroll(
             (TrackOver::Second, ScrollUnit::DuPerSecond) => k.at.as_f64(),
             (TrackOver::Beat, ScrollUnit::DuPerBeat) => k.at.as_f64(),
             (TrackOver::Beat, ScrollUnit::DuPerSecond) => match k.at {
-                KeyAt::Beat(b) => timeline
-                    .beat_to_sec(b)
-                    .unwrap_or_else(|| timeline.beat_f64_to_sec(b.as_f64())),
+                KeyAt::Beat(b) => timeline.beat_f64_to_sec(b.as_f64()),
                 KeyAt::Number(n) => timeline.beat_f64_to_sec(n),
             },
             (TrackOver::Second, ScrollUnit::DuPerBeat) => timeline.beat_at_sec(k.at.as_f64()),
@@ -1204,5 +1214,95 @@ mod tests {
             .unwrap();
         let rem = scroll.position_at(3.0, &tl) - scroll.position_at(2.5, &tl);
         assert!((rem - 337.5).abs() < 1e-9, "got {rem}");
+    }
+
+    #[test]
+    fn scroll_subdivides_symmetric_ease_in_out_and_cubic_segments() {
+        let tl = PhizoneTimeline::compile(&TimingSpec {
+            mode: TimingModeSpec::Tempo {
+                origin: OriginSpec::default(),
+                points: vec![TempoPointSpec {
+                    beat: Beat::ZERO,
+                    bpm: 120.0,
+                    to_next: None,
+                }],
+                pauses: vec![],
+                warps: vec![],
+            },
+            source_rate: None,
+            meter: vec![],
+            grids: Default::default(),
+            display: None,
+        })
+        .unwrap();
+
+        // EaseInOutQuad on [0s, 2s]: 0 -> 1000. At s=0.25 (t=0.5s), analytical antiderivative is
+        // 1000 * 2 * (2/3 * 0.25^3) = 20.833333... (whereas a single linear/quadratic segment gives 125.0).
+        let track_in_out = Track {
+            over: TrackOver::Second,
+            keys: vec![
+                Keyframe {
+                    at: KeyAt::Number(0.0),
+                    value: 0.0,
+                    incoming: None,
+                    ease: Some(Ease::EaseInOutQuad),
+                    ease_range: None,
+                },
+                Keyframe {
+                    at: KeyAt::Number(2.0),
+                    value: 1000.0,
+                    incoming: None,
+                    ease: Some(Ease::Step),
+                    ease_range: None,
+                },
+            ],
+        };
+        let scroll_in_out = CompiledScroll::compile_from_fn(
+            ScrollUnit::DuPerSecond,
+            vec![0.0, 2.0],
+            |s, left| eval_continuous_track_sided(&track_in_out, s, left),
+        )
+        .unwrap();
+        let got_q1 = scroll_in_out.position_at(0.5, &tl);
+        let expected_q1 = 1000.0 * 2.0 * (2.0 / 3.0) * 0.25_f64.powi(3);
+        assert!(
+            (got_q1 - expected_q1).abs() < 1e-3,
+            "EaseInOutQuad at u=0.25: got {got_q1}, expected {expected_q1}"
+        );
+
+        // EaseOutCubic on [0s, 1s]: 0 -> 1000. Analytical integral is 1000*(1.5*u^2 - u^3 + 0.25*u^4).
+        let track_cubic = Track {
+            over: TrackOver::Second,
+            keys: vec![
+                Keyframe {
+                    at: KeyAt::Number(0.0),
+                    value: 0.0,
+                    incoming: None,
+                    ease: Some(Ease::EaseOutCubic),
+                    ease_range: None,
+                },
+                Keyframe {
+                    at: KeyAt::Number(1.0),
+                    value: 1000.0,
+                    incoming: None,
+                    ease: Some(Ease::Step),
+                    ease_range: None,
+                },
+            ],
+        };
+        let scroll_cubic = CompiledScroll::compile_from_fn(
+            ScrollUnit::DuPerSecond,
+            vec![0.0, 1.0],
+            |s, left| eval_continuous_track_sided(&track_cubic, s, left),
+        )
+        .unwrap();
+        for u in [0.25_f64, 0.5, 0.75] {
+            let got = scroll_cubic.position_at(u, &tl);
+            let expected = 1000.0 * (1.5 * u * u - u.powi(3) + 0.25 * u.powi(4));
+            assert!(
+                (got - expected).abs() < 1e-3,
+                "EaseOutCubic at u={u}: got {got}, expected {expected}"
+            );
+        }
     }
 }

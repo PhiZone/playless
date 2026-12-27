@@ -16,15 +16,16 @@ use playless_core::{
 use playless_draw::{FontId as DrawFontId, ShaderId as DrawShaderId, TextureId as DrawTextureId};
 use playless_gameplay::compute_chart_hash;
 use playless_input::{InputDeviceId, PointerId, PointerPhase, RawInputEvent, RawInputKind};
-use playless_mode_api::{AspectPolicy, GameMode, ViewportMetrics};
+use playless_mode_api::{GameMode, ViewportMetrics};
+use playless_mode_phigros::pzc::{AssetKind, PhizoneBundle};
 use playless_mode_phigros::rpe_compat::{
-    BackgroundStyle, BundleLoadOptions, HitsoundClipSpec, PhigrosConfig, PhigrosMode, RpeBundle,
-    VideoRuntimeMeta, apply_background_texture, apply_bundle_assets, apply_ending_assets,
-    hitsound_clip_specs,
+    BundleLoadOptions, RpeBundle, RpeMigrateOptions, migrate_rpe_bundle_to_pzc_bundle,
 };
 use playless_mode_phigros::{
-    CUSTOM_HITSOUND_BASE, ChartFlip, PhigrosAssetSink, PhigrosResourcePack, PhigrosTextureSlots,
-    apply_resource_pack,
+    BackgroundStyle, CUSTOM_HITSOUND_BASE, ChartFlip, HitsoundClipSpec, PhigrosAssetSink,
+    PhigrosConfig, PhigrosMode, PhigrosResourcePack, PhigrosTextureSlots, PzcAssetSink,
+    apply_background_texture, apply_ending_assets, apply_pzc_bundle_assets, apply_resource_pack,
+    pzc_hitsound_clip_specs, sample_pzc_chart_json,
 };
 use playless_render::wgpu;
 use playless_render::{
@@ -150,6 +151,27 @@ impl PhigrosAssetSink for GpuAssetSink<'_> {
     }
 }
 
+impl PzcAssetSink for GpuAssetSink<'_> {
+    fn register_texture(&mut self, id: DrawTextureId, data: &TextureData) {
+        self.renderer
+            .register_texture(self.device, self.queue, TextureId(id.0), data);
+    }
+
+    fn register_truetype_font(
+        &mut self,
+        id: DrawFontId,
+        font_files: Vec<Vec<u8>>,
+    ) -> Result<(), String> {
+        self.renderer
+            .register_truetype_font(self.device, self.queue, FontId(id.0), font_files)
+    }
+
+    fn register_shader(&mut self, id: DrawShaderId, fragment_wgsl: &str) -> Result<(), String> {
+        self.renderer
+            .register_post_fx_shader(self.device, ShaderId(id.0), fragment_wgsl)
+    }
+}
+
 type FontIdAlias = DrawFontId;
 type ShaderIdAlias = DrawShaderId;
 
@@ -163,6 +185,22 @@ impl PhigrosAssetSink for NoopAssetSink {
     }
 
     fn register_shader(&mut self, _id: DrawShaderId, _wgsl: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+impl PzcAssetSink for NoopAssetSink {
+    fn register_texture(&mut self, _id: DrawTextureId, _data: &TextureData) {}
+
+    fn register_truetype_font(
+        &mut self,
+        _id: DrawFontId,
+        _font_files: Vec<Vec<u8>>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn register_shader(&mut self, _id: DrawShaderId, _fragment_wgsl: &str) -> Result<(), String> {
         Ok(())
     }
 }
@@ -403,8 +441,10 @@ struct MobileVideoSlot {
     texture_id: u32,
     path: String,
     local_path: String,
-    meta: VideoRuntimeMeta,
-    track_indices: Vec<usize>,
+    asset_ids: Vec<String>,
+    source_size: [u32; 2],
+    duration_sec: Option<f64>,
+    ready: bool,
 }
 
 pub struct MobileEngine {
@@ -420,8 +460,10 @@ pub struct MobileEngine {
     pending_inputs: Vec<RawInputEvent>,
     config: MobileConfig,
     pack: PhigrosResourcePack,
-    pack_named_fonts: HashMap<String, DrawFontId>,
-    bundle: Option<RpeBundle>,
+    pzc_bundle: Option<PhizoneBundle>,
+    rpe_bundle: Option<RpeBundle>,
+    source_asset_map: HashMap<String, String>,
+    diagnostics: Vec<String>,
     raw_bg: Option<TextureData>,
     bgm_pcm: Option<Arc<PcmBuffer>>,
     video_cache_dir: Option<PathBuf>,
@@ -441,6 +483,8 @@ impl MobileEngine {
         let gpu = MobileGpu::new();
         let sample_rate = default_output_sample_rate().unwrap_or(FALLBACK_SAMPLE_RATE);
 
+        let mut init_cfg = PhigrosConfig::default();
+        init_cfg.render.skin = pack.skin_metrics();
         let mut engine = Self {
             gpu,
             audio: None,
@@ -448,10 +492,7 @@ impl MobileEngine {
             audio_latency_override_ms: None,
             display_latency_ms: 0.0,
             session: Session::new(
-                PhigrosMode::new_sample(PhigrosConfig {
-                    skin: pack.skin_metrics(),
-                    ..Default::default()
-                }),
+                PhigrosMode::new_sample(init_cfg),
                 AudioPllClock::new(MusicTime::ZERO),
                 CalibrationConfig::default(),
             ),
@@ -461,8 +502,10 @@ impl MobileEngine {
             pending_inputs: Vec::new(),
             config,
             pack,
-            pack_named_fonts: HashMap::new(),
-            bundle: None,
+            pzc_bundle: None,
+            rpe_bundle: None,
+            source_asset_map: HashMap::new(),
+            diagnostics: Vec::new(),
             raw_bg: None,
             bgm_pcm: None,
             video_cache_dir: None,
@@ -472,7 +515,7 @@ impl MobileEngine {
             exit_requested: false,
             last_error: String::new(),
         };
-        engine.install_mode(None)?;
+        engine.install_mode()?;
         Ok(engine)
     }
 
@@ -489,14 +532,14 @@ impl MobileEngine {
     }
 
     pub fn chart_meta_json(&self) -> String {
-        let meta = self.session.mode().chart_meta();
+        let mode = self.session.mode();
         serde_json::json!({
-            "title": meta.name,
-            "composer": meta.composer,
-            "charter": meta.charter,
-            "level": meta.level,
+            "title": mode.title(),
+            "composer": mode.artist(),
+            "charter": mode.charter(),
+            "level": mode.level(),
             "pack_name": self.pack.meta.name,
-            "diagnostics": self.session.mode().chart.diagnostics,
+            "diagnostics": self.diagnostics,
         })
         .to_string()
     }
@@ -589,10 +632,13 @@ impl MobileEngine {
     }
 
     pub fn load_sample_chart(&mut self) -> Result<(), String> {
-        self.bundle = None;
+        self.pzc_bundle = None;
+        self.rpe_bundle = None;
+        self.source_asset_map.clear();
+        self.diagnostics.clear();
         self.raw_bg = None;
         self.bgm_pcm = None;
-        self.install_mode(None)
+        self.install_mode()
     }
 
     pub fn set_video_cache_dir(&mut self, dir: impl Into<PathBuf>) {
@@ -603,23 +649,36 @@ impl MobileEngine {
     }
 
     pub fn video_manifest_json(&self) -> String {
+        let mode = self.session.mode();
         let videos: Vec<serde_json::Value> = self
             .video_slots
             .iter()
             .enumerate()
             .map(|(i, slot)| {
-                let first_start = slot
-                    .track_indices
-                    .first()
-                    .and_then(|&ti| self.session.mode().chart.videos.get(ti))
-                    .map(|v| v.start_sec)
-                    .unwrap_or(0.0);
+                let first_start = mode
+                    .compiled
+                    .nodes
+                    .iter()
+                    .filter_map(|cn| {
+                        let aid = match &mode.compiled.project.nodes[cn.idx].kind {
+                            playless_mode_phigros::pzc::NodeKindSpec::Video { source, .. } => {
+                                source
+                            }
+                            _ => return None,
+                        };
+                        if slot.asset_ids.iter().any(|id| id == aid) {
+                            cn.start_ns.map(|ns| ns as f64 * 1e-9)
+                        } else {
+                            None
+                        }
+                    })
+                    .fold(f64::INFINITY, f64::min);
                 serde_json::json!({
                     "index": i,
                     "texture_id": slot.texture_id,
                     "path": slot.path,
                     "local_path": slot.local_path,
-                    "start_sec": first_start,
+                    "start_sec": if first_start.is_finite() { first_start } else { 0.0 },
                 })
             })
             .collect();
@@ -631,41 +690,32 @@ impl MobileEngine {
     }
 
     pub fn video_sync_state_json(&self) -> String {
-        let chart_sec = self.session.render_time().as_secs_f64();
+        let render_ns = self.session.render_time().as_nanos();
         let mode = self.session.mode();
+        let mut durations: HashMap<String, f64> = HashMap::new();
+        for slot in &self.video_slots {
+            if let Some(d) = slot.duration_sec {
+                for aid in &slot.asset_ids {
+                    durations.insert(aid.clone(), d);
+                }
+            }
+        }
+        let active_pairs = mode.active_video_timestamps(render_ns, &durations);
         let videos: Vec<serde_json::Value> = self
             .video_slots
             .iter()
             .enumerate()
             .map(|(i, slot)| {
-                let mut active = false;
-                let mut target_ms = 0.0_f64;
-                let mut found_upcoming = false;
-                for &ti in &slot.track_indices {
-                    let Some(v) = mode.chart.videos.get(ti) else {
-                        continue;
-                    };
-                    let in_window = chart_sec >= 0.0
-                        && chart_sec >= v.start_sec
-                        && slot
-                            .meta
-                            .duration_sec
-                            .is_none_or(|d| chart_sec < v.start_sec + d);
-                    if in_window {
-                        active = true;
-                        target_ms = (chart_sec - v.start_sec) * 1000.0;
-                        break;
-                    }
-                    if chart_sec < v.start_sec {
-                        found_upcoming = true;
-                    }
-                }
-                if !active && !found_upcoming && chart_sec >= 0.0 {
-                    target_ms = slot.meta.duration_sec.unwrap_or(0.0) * 1000.0;
-                }
+                let found = active_pairs
+                    .iter()
+                    .find(|(aid, _)| slot.asset_ids.iter().any(|id| id == aid));
+                let (active, target_ms) = match found {
+                    Some((_, sec)) => (true, (sec * 1000.0).max(0.0)),
+                    None => (false, 0.0),
+                };
                 serde_json::json!({
                     "index": i,
-                    "target_ms": target_ms.max(0.0),
+                    "target_ms": target_ms,
                     "active": active,
                 })
             })
@@ -696,15 +746,23 @@ impl MobileEngine {
             return;
         };
         let dur_sec = (duration_ms.is_finite() && duration_ms > 0.0).then_some(duration_ms / 1000.0);
-        slot.meta.source_size = [width, height];
-        slot.meta.duration_sec = dur_sec;
-        slot.meta.ready = ready && width > 0 && height > 0;
-        let meta = slot.meta;
-        let indices = slot.track_indices.clone();
-        let states = &mut self.session.mode_mut().config.video_states;
-        for ti in indices {
-            if let Some(dst) = states.get_mut(ti) {
-                *dst = meta;
+        slot.source_size = [width, height];
+        slot.duration_sec = dur_sec;
+        slot.ready = ready && width > 0 && height > 0;
+        let tid = DrawTextureId(slot.texture_id);
+        let is_ready = slot.ready;
+        let aids = slot.asset_ids.clone();
+        let bindings = self.session.mode_mut().asset_bindings_mut();
+        for aid in aids {
+            if is_ready {
+                bindings.videos.insert(aid.clone(), (tid, [width, height]));
+            } else {
+                bindings.videos.remove(&aid);
+            }
+            if let Some(d) = dur_sec {
+                bindings.video_durations.insert(aid, d);
+            } else {
+                bindings.video_durations.remove(&aid);
             }
         }
     }
@@ -826,22 +884,20 @@ impl MobileEngine {
         let Some(slot) = self.video_slots.get_mut(slot_idx) else {
             return;
         };
-        if slot.meta.ready && slot.meta.source_size == [width, height] {
+        if slot.ready && slot.source_size == [width, height] {
             return;
         }
-        slot.meta.source_size = [width, height];
-        slot.meta.ready = true;
-        let meta = slot.meta;
-        let indices = slot.track_indices.clone();
-        let states = &mut self.session.mode_mut().config.video_states;
-        for ti in indices {
-            if let Some(dst) = states.get_mut(ti) {
-                *dst = meta;
-            }
+        slot.source_size = [width, height];
+        slot.ready = true;
+        let tid = DrawTextureId(slot.texture_id);
+        let aids = slot.asset_ids.clone();
+        let videos = &mut self.session.mode_mut().asset_bindings_mut().videos;
+        for aid in aids {
+            videos.insert(aid, (tid, [width, height]));
         }
     }
 
-    fn rebuild_video_slots(&mut self, bundle: Option<&RpeBundle>, mode: &mut PhigrosMode) {
+    fn rebuild_video_slots(&mut self, mode: &mut PhigrosMode) {
         if let Some(gpu) = self.gpu.active.as_mut() {
             for old in &self.video_slots {
                 gpu.renderer.remove_video_texture(TextureId(old.texture_id));
@@ -850,50 +906,66 @@ impl MobileEngine {
         self.video_slots.clear();
         self.video_generation = self.video_generation.wrapping_add(1);
         self.video_seek_seq = self.video_seek_seq.wrapping_add(1);
-        mode.config.video_states.clear();
-        mode.config
-            .video_states
-            .resize(mode.chart.videos.len(), VideoRuntimeMeta::default());
+        mode.asset_bindings_mut().videos.clear();
+        mode.asset_bindings_mut().video_durations.clear();
 
-        let Some(input) = bundle else {
+        let Some(rpe) = self.rpe_bundle.as_ref() else {
             return;
         };
-        let mut by_path: HashMap<String, usize> = HashMap::new();
-        for (ti, v) in mode.chart.videos.iter().enumerate() {
-            let key = v.path.to_ascii_lowercase();
-            let slot_idx = if let Some(&existing) = by_path.get(&key) {
-                Some(existing)
-            } else if let Some(src) = input.video_sources.get(&v.path)
-                && let Some(local) = src.local_path()
-            {
+        let Some(pzc) = self.pzc_bundle.as_ref() else {
+            return;
+        };
+        let mut by_local: HashMap<String, usize> = HashMap::new();
+        for (aid, spec) in &pzc.project.assets {
+            if spec.kind != AssetKind::Video {
+                continue;
+            }
+            let orig = self
+                .source_asset_map
+                .get(&spec.path)
+                .map(String::as_str)
+                .unwrap_or(spec.path.as_str());
+            let norm = orig.trim().replace('\\', "/");
+            let norm_stripped = norm.trim_start_matches('/');
+            let found = rpe.video_sources.get(norm_stripped).or_else(|| {
+                rpe.video_sources
+                    .iter()
+                    .find(|(k, _)| {
+                        k.eq_ignore_ascii_case(norm_stripped)
+                            || k.rsplit('/')
+                                .next()
+                                .is_some_and(|b| b.eq_ignore_ascii_case(norm_stripped))
+                    })
+                    .map(|(_, v)| v)
+            });
+            let Some(local) = found.and_then(|src| src.local_path()) else {
+                continue;
+            };
+            let local_str = local.to_string_lossy().into_owned();
+            let key = norm_stripped.to_ascii_lowercase();
+            let slot_idx = if let Some(&existing) = by_local.get(&key) {
+                existing
+            } else {
                 let idx = self.video_slots.len();
                 let tid = PhigrosTextureSlots::VIDEO_BASE + idx as u32;
                 self.video_slots.push(MobileVideoSlot {
                     texture_id: tid,
-                    path: v.path.clone(),
-                    local_path: local.to_string_lossy().into_owned(),
-                    meta: VideoRuntimeMeta {
-                        texture_id: DrawTextureId(tid),
-                        source_size: [0, 0],
-                        duration_sec: None,
-                        ready: false,
-                    },
-                    track_indices: Vec::new(),
+                    path: norm_stripped.to_string(),
+                    local_path: local_str,
+                    asset_ids: Vec::new(),
+                    source_size: [0, 0],
+                    duration_sec: None,
+                    ready: false,
                 });
-                by_path.insert(key, idx);
-                Some(idx)
-            } else {
-                None
+                by_local.insert(key, idx);
+                idx
             };
-            if let Some(idx) = slot_idx {
-                self.video_slots[idx].track_indices.push(ti);
-                mode.config.video_states[ti] = self.video_slots[idx].meta;
-            }
+            self.video_slots[slot_idx].asset_ids.push(aid.clone());
         }
     }
 
     pub fn load_pez_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
-        let mut bundle = RpeBundle::from_zip_bytes_in_temp_dir(
+        let mut rpe = RpeBundle::from_zip_bytes_in_temp_dir(
             bytes,
             &BundleLoadOptions {
                 chart_entry: None,
@@ -903,7 +975,7 @@ impl MobileEngine {
         )
         .map_err(|e| e.0)?;
 
-        let decoded_bgm = match bundle.audio.take() {
+        let decoded_bgm = match rpe.audio.take() {
             Some((name, audio_bytes)) => {
                 let ext = Path::new(&name).extension().and_then(|e| e.to_str());
                 Some(Arc::new(
@@ -913,13 +985,32 @@ impl MobileEngine {
             }
             None => None,
         };
-        self.raw_bg = bundle
-            .illustration
-            .as_ref()
-            .and_then(|(_, img)| TextureData::from_image_bytes(img).ok());
+        let (pzc_bundle, mig) = migrate_rpe_bundle_to_pzc_bundle(
+            &rpe,
+            &RpeMigrateOptions::default(),
+            None,
+            false,
+        )
+        .map_err(|e| e.0)?;
+        self.raw_bg = pzc_bundle
+            .project
+            .meta
+            .cover
+            .as_deref()
+            .and_then(|cid| pzc_bundle.project.assets.get(cid))
+            .and_then(|a| pzc_bundle.files.get(&a.path))
+            .and_then(|img| TextureData::from_image_bytes(img).ok());
         self.bgm_pcm = decoded_bgm;
-        self.bundle = Some(bundle);
-        self.install_mode(self.bundle.clone())
+        self.source_asset_map = mig.source_asset_map.into_iter().collect();
+        self.diagnostics = mig
+            .report
+            .diagnostics
+            .into_iter()
+            .map(|d| format!("[{:?}] {}: {}", d.severity, d.pointer, d.message))
+            .collect();
+        self.pzc_bundle = Some(pzc_bundle);
+        self.rpe_bundle = Some(rpe);
+        self.install_mode()
     }
 
     pub fn load_respack_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
@@ -954,20 +1045,16 @@ impl MobileEngine {
         }
         self.session.set_practice(next.practice);
 
-        let aspect = aspect_from_u32(next.aspect_mode);
-        let dpi = next.dpi.max(72.0);
+        let dpi = next.dpi.max(72.0) as f64;
         let mode = self.session.mode_mut();
         mode.set_autoplay(next.autoplay);
         mode.set_challenge_mode(next.challenge_mode);
-        mode.set_aspect_policy(aspect);
-        mode.config.chart_flip = ChartFlip::from_mask(next.flip_mask);
-        mode.config.note_scale = next.note_scale.clamp(0.25, 2.5);
-        mode.config.line_thickness = next.line_thickness.clamp(0.1, 4.0);
-        mode.config.fc_ap_indicator = next.fc_ap_indicator;
-        mode.config.simultaneous_note_hint = next.simultaneous_note_hint;
-        mode.config.hide_score_subline = next.hide_score_subline;
-        mode.config.dpi = dpi;
-        mode.judge.dpi = dpi;
+        mode.set_flip(ChartFlip::from_mask(next.flip_mask));
+        mode.set_dpi(dpi);
+        mode.config.render.user_note_scale = next.note_scale.clamp(0.25, 2.5);
+        mode.config.render.fc_ap_indicator = next.fc_ap_indicator;
+        mode.config.render.simultaneous_note_hint = next.simultaneous_note_hint;
+        mode.config.render.hide_score_subline = next.hide_score_subline;
 
         let rate = if next.rate.is_finite() && next.rate > 0.05 {
             next.rate.clamp(0.25, 4.0)
@@ -1040,9 +1127,7 @@ impl MobileEngine {
     }
 
     pub fn seek_ms(&mut self, time_ms: f64) {
-        let max_ms = (self.session.mode().duration_sec() * 1000.0
-            + self.session.mode().chart.meta.offset_ms)
-            .max(0.0);
+        let max_ms = (self.session.mode().duration_sec() * 1000.0).max(0.0);
         let clamped = time_ms.clamp(0.0, max_ms);
         self.pending_inputs.clear();
         self.overlay.cancel_drag();
@@ -1194,20 +1279,16 @@ impl MobileEngine {
             return Err("no recorded inputs in current attempt".to_string());
         }
         let chart_hash = self
-            .bundle
+            .pzc_bundle
             .as_ref()
-            .map(|b| compute_chart_hash(b.chart_json.as_bytes()))
-            .unwrap_or_else(|| {
-                compute_chart_hash(
-                    playless_mode_phigros::rpe_compat::sample_rpe_chart_json().as_bytes(),
-                )
-            });
+            .map(|b| b.content_hash)
+            .unwrap_or_else(|| compute_chart_hash(sample_pzc_chart_json().as_bytes()));
         let mode = self.session.mode();
         let replay = self.session.build_replay(
             chart_hash,
-            Some(mode.judge.dpi),
+            Some(mode.judge.dpi as f32),
             mode.config.challenge_mode,
-            mode.config.chart_flip.to_mask(),
+            mode.config.flip.to_mask(),
             self.config.aspect_mode,
         );
         replay.encode_bytes().map_err(|e| e.0)
@@ -1240,28 +1321,29 @@ impl MobileEngine {
         self.session.dispatch(action, now);
     }
 
-    fn build_phigros_config(&self, named_fonts: HashMap<String, DrawFontId>) -> PhigrosConfig {
-        PhigrosConfig {
+    fn build_phigros_config(&self) -> PhigrosConfig {
+        let mut cfg = PhigrosConfig {
             autoplay: self.config.autoplay,
             challenge_mode: self.config.challenge_mode,
-            aspect_policy: aspect_from_u32(self.config.aspect_mode),
-            note_scale: self.config.note_scale.clamp(0.25, 2.5),
-            line_thickness: self.config.line_thickness.clamp(0.1, 4.0),
-            fc_ap_indicator: self.config.fc_ap_indicator,
-            simultaneous_note_hint: self.config.simultaneous_note_hint,
-            hide_score_subline: self.config.hide_score_subline,
-            chart_flip: ChartFlip::from_mask(self.config.flip_mask),
-            named_fonts,
-            skin: self.pack.skin_metrics(),
-            dpi: self.config.dpi.max(72.0),
+            dpi: self.config.dpi.max(72.0) as f64,
+            flip: ChartFlip::from_mask(self.config.flip_mask),
+            duration_sec: self
+                .bgm_pcm
+                .as_ref()
+                .map(|b| b.duration().as_secs_f64().max(0.5)),
             ..Default::default()
-        }
+        };
+        cfg.render.user_note_scale = self.config.note_scale.clamp(0.25, 2.5);
+        cfg.render.fc_ap_indicator = self.config.fc_ap_indicator;
+        cfg.render.simultaneous_note_hint = self.config.simultaneous_note_hint;
+        cfg.render.hide_score_subline = self.config.hide_score_subline;
+        cfg.render.bg_blur = self.config.bg_blur.clamp(0.0, 2.0);
+        cfg.render.bg_luminance = self.config.bg_luminance.clamp(0.0, 1.0);
+        cfg.render.skin = self.pack.skin_metrics();
+        cfg
     }
 
-    fn upload_pack_to_gpu(
-        &mut self,
-    ) -> Result<(HashMap<String, DrawFontId>, Vec<HitsoundClipSpec>), String> {
-        let mut named_fonts = HashMap::new();
+    fn upload_pack_to_gpu(&mut self) -> Result<(), String> {
         let report = if let Some(gpu) = self.gpu.active.as_mut() {
             let mut sink = GpuAssetSink {
                 device: &gpu.device,
@@ -1275,45 +1357,38 @@ impl MobileEngine {
         for w in report.warnings {
             eprintln!("Warning: {w}");
         }
-        named_fonts.extend(report.named_fonts);
-        Ok((named_fonts, Vec::new()))
+        Ok(())
     }
 
-    fn install_mode(&mut self, bundle: Option<RpeBundle>) -> Result<(), String> {
+    fn install_mode(&mut self) -> Result<(), String> {
         self.audio = None;
-        let (named_fonts, _) = self.upload_pack_to_gpu()?;
-        self.pack_named_fonts = named_fonts.clone();
-        let cfg = self.build_phigros_config(named_fonts);
+        self.upload_pack_to_gpu()?;
+        let cfg = self.build_phigros_config();
 
-        let mut mode = match &bundle {
-            Some(b) => PhigrosMode::from_rpe_json(&b.chart_json, b.extra_json.as_deref(), cfg)
-                .map_err(|e| e.0)?,
+        let mut mode = match &self.pzc_bundle {
+            Some(b) => PhigrosMode::from_bundle(b, cfg).map_err(|e| e.0)?,
             None => PhigrosMode::new_sample(cfg),
         };
-        self.rebuild_video_slots(bundle.as_ref(), &mut mode);
+        self.rebuild_video_slots(&mut mode);
 
-        let bg_style = BackgroundStyle {
-            blur: self.config.bg_blur.clamp(0.0, 2.0),
-            luminance: self.config.bg_luminance.clamp(0.0, 1.0),
-        };
-        if let Some(b) = &bundle {
+        if let Some(b) = &self.pzc_bundle {
             if let Some(gpu) = self.gpu.active.as_mut() {
                 let mut sink = GpuAssetSink {
                     device: &gpu.device,
                     queue: &gpu.queue,
                     renderer: &mut gpu.renderer,
                 };
-                let report = apply_bundle_assets(b, &mut mode, &mut sink, bg_style);
+                let report = apply_pzc_bundle_assets(b, &mut mode, &mut sink);
                 for w in report.warnings {
                     eprintln!("Warning: {w}");
                 }
             } else {
-                let _ = apply_bundle_assets(b, &mut mode, &mut NoopAssetSink, bg_style);
+                let _ = apply_pzc_bundle_assets(b, &mut mode, &mut NoopAssetSink);
             }
         }
 
         let mut hitsounds =
-            decode_hitsounds_for_mode(&self.pack, bundle.as_ref(), &mut mode, self.sample_rate)?;
+            decode_hitsounds_for_mode(&self.pack, self.pzc_bundle.as_ref(), &mut mode, self.sample_rate)?;
 
         let ending_clips = if let Some(gpu) = self.gpu.active.as_mut() {
             let mut sink = GpuAssetSink {
@@ -1361,7 +1436,7 @@ impl MobileEngine {
         };
         overlay.set_song(&bgm.samples, bgm.channels as usize);
 
-        let chart_offset = RealDuration::from_secs_f64(-mode.chart.meta.offset_ms / 1000.0);
+        let chart_offset = RealDuration::ZERO;
         let input_offset = RealDuration::from_secs_f64(self.config.input_offset_ms as f64 / 1000.0);
         let visual_offset =
             RealDuration::from_secs_f64(self.config.visual_offset_ms as f64 / 1000.0);
@@ -1417,9 +1492,7 @@ impl MobileEngine {
     }
 
     fn reapply_pack_preserving_chart(&mut self) -> Result<(), String> {
-        // Re-upload pack visuals, ending clips, and bundle visuals; also rebuild hitsounds + ending audio.
-        let bundle = self.bundle.clone();
-        self.install_mode(bundle)
+        self.install_mode()
     }
 
     #[cfg_attr(
@@ -1439,17 +1512,13 @@ impl MobileEngine {
         for w in report.warnings {
             eprintln!("Warning: {w}");
         }
-        self.pack_named_fonts = report.named_fonts.clone();
         let mode = self.session.mode_mut();
-        mode.config.reset_loaded_assets(report.named_fonts);
-        mode.config.skin = self.pack.skin_metrics();
+        mode.config.render.skin = self.pack.skin_metrics();
+        mode.config.render.bg_blur = self.config.bg_blur.clamp(0.0, 2.0);
+        mode.config.render.bg_luminance = self.config.bg_luminance.clamp(0.0, 1.0);
         let _ = apply_ending_assets(&self.pack, &mut sink, mode);
-        if let Some(b) = &self.bundle {
-            let style = BackgroundStyle {
-                blur: self.config.bg_blur.clamp(0.0, 2.0),
-                luminance: self.config.bg_luminance.clamp(0.0, 1.0),
-            };
-            let b_report = apply_bundle_assets(b, mode, &mut sink, style);
+        if let Some(b) = &self.pzc_bundle {
+            let b_report = apply_pzc_bundle_assets(b, mode, &mut sink);
             for w in b_report.warnings {
                 eprintln!("Warning: {w}");
             }
@@ -1461,7 +1530,6 @@ impl MobileEngine {
     fn snapshot_telemetry(&self) -> MobileTelemetry {
         let m_time = self.session.render_time();
         let mode = self.session.mode();
-        let meta = mode.chart_meta();
         let beat = mode.timeline().beat_at(m_time, Continuity::Right).as_f64();
         let bpm = mode.timeline().tempo_map().bpm_at_time(m_time);
         let (p, g, b, m) = mode.counts();
@@ -1478,7 +1546,7 @@ impl MobileEngine {
             display_score: self
                 .session
                 .result()
-                .map_or_else(|| mode.judge.display_score_u32(), |r| r.score),
+                .map_or_else(|| mode.display_score(), |r| r.score),
             combo: mode.combo(),
             max_combo: mode.max_combo(),
             perfect: p,
@@ -1487,11 +1555,11 @@ impl MobileEngine {
             miss: m,
             media_ms: self.session.media_time().as_millis_f64(),
             transport_ms: self.session.raw_media_time().as_millis_f64(),
-            duration_ms: (mode.duration_sec() * 1000.0 + meta.offset_ms).max(0.0),
+            duration_ms: (mode.duration_sec() * 1000.0).max(0.0),
             beat,
             bpm,
             accuracy: mode.accuracy(),
-            std_dev_ms: mode.judge.display_std_dev_ms(),
+            std_dev_ms: mode.std_dev_ms(),
             rate: self.session.rate(),
             playing: self.session.is_playing(),
             can_seek: self.session.can_seek(),
@@ -1537,28 +1605,13 @@ pub fn resolve_event_host_time_anchored(
     HostTime::from_nanos((now_engine.as_nanos() + delta_ns).max(0))
 }
 
-fn aspect_from_u32(code: u32) -> AspectPolicy {
-    match code {
-        1 => AspectPolicy::FixedAspect(16.0 / 9.0),
-        2 => AspectPolicy::FixedAspect(3.0 / 2.0),
-        3 => AspectPolicy::FixedAspect(4.0 / 3.0),
-        4 => AspectPolicy::FixedAspect(1.0),
-        _ => AspectPolicy::Fill,
-    }
-}
-
 fn decode_hitsounds_for_mode(
     pack: &PhigrosResourcePack,
-    bundle: Option<&RpeBundle>,
+    bundle: Option<&PhizoneBundle>,
     mode: &mut PhigrosMode,
     sr: u32,
 ) -> Result<Vec<PcmBuffer>, String> {
-    let specs = hitsound_clip_specs(
-        &pack.hitsounds,
-        bundle.map(|b| &b.custom_hitsounds),
-        &mode.chart,
-    );
-    mode.config.loaded_custom_hitsounds.clear();
+    let specs: Vec<HitsoundClipSpec> = pzc_hitsound_clip_specs(&pack.hitsounds, bundle, mode);
     let max_id = specs.iter().map(|s| s.id).max().unwrap_or(2) as usize;
     let mut buffers = vec![PcmBuffer::empty_stereo(sr); max_id + 1];
     for spec in specs {
@@ -1572,9 +1625,6 @@ fn decode_hitsounds_for_mode(
         let ext = Path::new(&spec.name).extension().and_then(|e| e.to_str());
         match decode_bytes(bytes, ext, Some(sr)) {
             Ok(buf) => {
-                if spec.id >= CUSTOM_HITSOUND_BASE {
-                    mode.config.loaded_custom_hitsounds.insert(spec.id);
-                }
                 buffers[spec.id as usize] = buf;
             }
             Err(e) => {

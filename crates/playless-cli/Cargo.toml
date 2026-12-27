@@ -22,7 +22,6 @@ playless-draw.workspace = true
 playless-gameplay.workspace = true
 playless-mode-api.workspace = true
 playless-runtime.workspace = true
-playless-ui.workspace = true
 playless-build-info.workspace = true
 playless-mode-phigros = { workspace = true, features = ["rpe-compat"] }
 playless-render.workspace = true

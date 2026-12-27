@@ -3059,6 +3059,11 @@ fn upload_texture(
             }
         }
     }
+    // Flush large texture uploads immediately so wgpu's staging belt does not accumulate
+    // gigabytes of pending staging memory when loading charts with 100+ high-res assets.
+    if (width as u64) * (height as u64) >= 262_144 {
+        queue.submit([]);
+    }
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some(label),

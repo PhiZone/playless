@@ -10,7 +10,7 @@
 //! 2. [`RpeCompatMode::HistoricalPlayless`]: Preserves historical `phigros-rpe` playback semantics
 //!    for differential comparison.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use playless_assets::{
     AnimatedTextureAtlas, CHROMATIC_WGSL, CIRCLE_BLUR_WGSL, FISHEYE_WGSL, GLITCH_WGSL,
@@ -25,6 +25,7 @@ use playless_package::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[cfg(test)]
 use crate::mode::{PhigrosConfig as NativePhigrosConfig, PhigrosMode as NativePhigrosMode};
 use crate::pzc::ast::{
     AnimatorGroupBy, AnimatorOpSpec, AnimatorSample, AnimatorSelectorSpec, AnimatorSpec,
@@ -48,20 +49,11 @@ use crate::rpe_compat::easing::EasingSpec;
 use crate::rpe_compat::rpe_shader::{
     CompiledCustomShader, UniformKind, compile_rpe_glsl_shader,
 };
-use crate::rpe_compat::{PhigrosConfig as LegacyPhigrosConfig, PhigrosMode as LegacyPhigrosMode};
 
 pub const RPE_DESIGN_WIDTH: u32 = 1350;
 pub const RPE_DESIGN_HEIGHT: u32 = 900;
 /// `speed_px_per_sec = pf_h * (2/15) = (pf_h / 900) * 120.0` => 120 design-units/sec per RPE speed unit.
 pub const RPE_SPEED_DU_PER_SEC: f64 = 120.0;
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RpeCompatMode {
-    /// Author-intent migration into native `pzc/1` (`PhigrosMode`).
-    MigrateIntent,
-    /// Historical `phigros-rpe` playback semantics (`rpe_compat::PhigrosMode`).
-    HistoricalPlayless,
-}
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JudgeWidthConflictPolicy {
@@ -150,19 +142,6 @@ pub struct RpeMigratedChart {
     pub generated_assets: BTreeMap<String, Vec<u8>>,
     /// Map from `project.assets[id].path` (package-root-relative) to the original RPE path.
     pub source_asset_map: BTreeMap<String, String>,
-}
-
-/// Unified compatibility runner exposing both author-intent migration (`crate::PhigrosMode`)
-/// and historical `phigros-rpe` playback (`rpe_compat::PhigrosMode`).
-pub enum RpeCompatRunner {
-    Migrated {
-        mode: Box<NativePhigrosMode>,
-        report: RpeMigrationReport,
-    },
-    Historical {
-        mode: Box<LegacyPhigrosMode>,
-        report: RpeMigrationReport,
-    },
 }
 
 // ---------------------------------------------------------------------------
@@ -265,7 +244,7 @@ struct RawControlItem {
     #[serde(default)]
     x: f64,
     #[serde(default = "default_easing_type")]
-    easing: u8,
+    easing: i64,
     #[serde(default)]
     alpha: Option<f64>,
     #[serde(default)]
@@ -325,7 +304,7 @@ struct RawFloatEvent {
     #[serde(default)]
     end: f64,
     #[serde(default = "default_easing_type")]
-    easing_type: u8,
+    easing_type: i64,
     #[serde(default)]
     easing_left: f64,
     #[serde(default = "default_one_f64")]
@@ -348,7 +327,7 @@ struct RawColorEvent {
     #[serde(default = "default_rgb_white")]
     end: [f64; 3],
     #[serde(default = "default_easing_type")]
-    easing_type: u8,
+    easing_type: i64,
     #[serde(default)]
     easing_left: f64,
     #[serde(default = "default_one_f64")]
@@ -359,7 +338,239 @@ struct RawColorEvent {
     bezier_points: Option<Vec<f64>>,
 }
 
-use super::rpe_codec::RawTextEvent;
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawTextEvent {
+    #[serde(default = "default_triple")]
+    start_time: [i64; 3],
+    #[serde(default = "default_triple")]
+    end_time: [i64; 3],
+    #[serde(default)]
+    start: String,
+    #[serde(default)]
+    end: String,
+    #[serde(default = "default_easing_type")]
+    easing_type: i64,
+    #[serde(default)]
+    easing_left: f64,
+    #[serde(default = "default_one_f64")]
+    easing_right: f64,
+    #[serde(default)]
+    bezier: u8,
+    #[serde(default)]
+    bezier_points: Option<Vec<f64>>,
+    #[serde(default)]
+    font: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct TextEvent {
+    start_sec: f64,
+    end_sec: f64,
+    start: String,
+    end: String,
+    easing: EasingSpec,
+    font: Option<String>,
+}
+
+struct TextTrack {
+    events: Vec<TextEvent>,
+}
+
+impl TextTrack {
+    fn new(mut events: Vec<TextEvent>) -> Self {
+        events.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+        Self { events }
+    }
+
+    fn eval_at(&self, t_sec: f64) -> Option<(String, Option<String>)> {
+        if self.events.is_empty() {
+            return None;
+        }
+        if t_sec < self.events[0].start_sec {
+            return Some((
+                strip_p_marker(&self.events[0].start),
+                self.events[0].font.clone(),
+            ));
+        }
+        let idx = self
+            .events
+            .partition_point(|e| e.start_sec <= t_sec)
+            .saturating_sub(1);
+        let ev = &self.events[idx];
+        if t_sec >= ev.end_sec || ev.end_sec <= ev.start_sec {
+            return Some((strip_p_marker(&ev.end), ev.font.clone()));
+        }
+        let u = ((t_sec - ev.start_sec) / (ev.end_sec - ev.start_sec)).clamp(0.0, 1.0);
+        let p = ev.easing.evaluate(u);
+        Some((interpolate_rpe_text(&ev.start, &ev.end, p), ev.font.clone()))
+    }
+}
+
+fn strip_p_marker(s: &str) -> String {
+    s.replace("%P%", "")
+}
+
+fn interpolate_rpe_text(start: &str, end: &str, eased_p: f64) -> String {
+    if let (Some((s_pre, s_post)), Some((e_pre, e_post))) =
+        (start.split_once("%P%"), end.split_once("%P%"))
+    {
+        let s_num_str = format!("{s_pre}{s_post}");
+        let e_num_str = format!("{e_pre}{e_post}");
+        let s_val = s_num_str.trim().parse::<f64>().unwrap_or(0.0);
+        let e_val = e_num_str.trim().parse::<f64>().unwrap_or(0.0);
+        let val = s_val + (e_val - s_val) * eased_p;
+        if s_num_str.contains('.') || e_num_str.contains('.') {
+            return format!("{val:.3}");
+        }
+        return format!("{}", val.round() as i64);
+    }
+    let t = eased_p.clamp(0.0, 1.0);
+    let s_clean = strip_p_marker(start);
+    let e_clean = strip_p_marker(end);
+    if s_clean.is_empty() {
+        let total = e_clean.chars().count();
+        let take_n = ((total as f64) * t).round() as usize;
+        return e_clean.chars().take(take_n).collect();
+    }
+    if e_clean.is_empty() {
+        let total = s_clean.chars().count();
+        let take_n = ((total as f64) * (1.0 - t)).round() as usize;
+        return s_clean.chars().take(take_n).collect();
+    }
+    if e_clean.starts_with(&s_clean) {
+        let s_len = s_clean.chars().count();
+        let e_len = e_clean.chars().count();
+        let take_n = s_len + (((e_len - s_len) as f64) * t).floor() as usize;
+        return e_clean.chars().take(take_n).collect();
+    }
+    if s_clean.starts_with(&e_clean) {
+        let s_len = s_clean.chars().count();
+        let e_len = e_clean.chars().count();
+        let take_n = e_len + (((s_len - e_len) as f64) * (1.0 - t)).round() as usize;
+        return s_clean.chars().take(take_n).collect();
+    }
+    if t >= 0.5 { e_clean } else { s_clean }
+}
+
+impl RawTextEvent {
+    fn to_event(&self, timeline: &MusicalTimeline) -> TextEvent {
+        let sb = triple_to_beat(self.start_time);
+        let eb = triple_to_beat(self.end_time).max(sb);
+        let font = self
+            .font
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        TextEvent {
+            start_sec: timeline.tempo_map().beat_to_time(sb).as_secs_f64(),
+            end_sec: timeline.tempo_map().beat_to_time(eb).as_secs_f64(),
+            start: self.start.clone(),
+            end: self.end.clone(),
+            easing: easing_spec_from_raw(
+                self.easing_type,
+                self.easing_left,
+                self.easing_right,
+                self.bezier,
+                self.bezier_points.as_deref(),
+            ),
+            font,
+        }
+    }
+}
+
+enum ExtraBpmParse {
+    Absent,
+    Valid(Vec<TempoChange>),
+    Invalid,
+}
+
+fn parse_extra_bpm_changes(val: Option<&Value>) -> ExtraBpmParse {
+    let Some(val) = val.filter(|v| !v.is_null()) else {
+        return ExtraBpmParse::Absent;
+    };
+    if let Some(single) = val.as_f64() {
+        return if single.is_finite() && single > 0.0 {
+            ExtraBpmParse::Valid(vec![TempoChange {
+                start_beat: Beat::ZERO,
+                bpm: single,
+            }])
+        } else {
+            ExtraBpmParse::Invalid
+        };
+    }
+    let Some(arr) = val.as_array() else {
+        return ExtraBpmParse::Invalid;
+    };
+    if arr.is_empty() {
+        return ExtraBpmParse::Absent;
+    }
+    let mut entries: Vec<(Beat, f64)> = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            return ExtraBpmParse::Invalid;
+        };
+        let Some(time) = obj
+            .get("time")
+            .or_else(|| obj.get("startTime"))
+            .and_then(|v| {
+                let a = v.as_array()?;
+                if a.len() < 3 {
+                    return None;
+                }
+                Some([a[0].as_i64()?, a[1].as_i64()?, a[2].as_i64()?])
+            })
+        else {
+            return ExtraBpmParse::Invalid;
+        };
+        let Some(bpm) = obj.get("bpm").and_then(Value::as_f64) else {
+            return ExtraBpmParse::Invalid;
+        };
+        if time[2] == 0 || !bpm.is_finite() || bpm <= 0.0 {
+            return ExtraBpmParse::Invalid;
+        }
+        entries.push((triple_to_beat(time), bpm));
+    }
+    entries.sort_by_key(|a| a.0);
+    let mut deduped: Vec<TempoChange> = Vec::with_capacity(entries.len());
+    for (beat, bpm) in entries {
+        if let Some(last) = deduped.last_mut()
+            && last.start_beat == beat
+        {
+            last.bpm = bpm;
+        } else {
+            deduped.push(TempoChange {
+                start_beat: beat,
+                bpm,
+            });
+        }
+    }
+    ExtraBpmParse::Valid(deduped)
+}
+
+fn coalesce_tempo_changes(changes: &[TempoChange]) -> Vec<TempoChange> {
+    let mut out: Vec<TempoChange> = Vec::with_capacity(changes.len());
+    for &tc in changes {
+        if let Some(last) = out.last()
+            && (last.bpm - tc.bpm).abs() < 1e-4
+        {
+            continue;
+        }
+        out.push(tc);
+    }
+    out
+}
+
+fn tempo_changes_equivalent(a: &[TempoChange], b: &[TempoChange]) -> bool {
+    let na = coalesce_tempo_changes(a);
+    let nb = coalesce_tempo_changes(b);
+    na.len() == nb.len()
+        && na
+            .iter()
+            .zip(&nb)
+            .all(|(x, y)| x.start_beat == y.start_beat && (x.bpm - y.bpm).abs() < 1e-4)
+}
 
 #[allow(dead_code)]
 #[derive(Deserialize)]
@@ -501,7 +712,7 @@ fn default_anchor() -> [f64; 2] {
 fn default_line_texture() -> String {
     "line.png".to_string()
 }
-fn default_easing_type() -> u8 {
+fn default_easing_type() -> i64 {
     1
 }
 fn default_rgb_white() -> [f64; 3] {
@@ -541,12 +752,22 @@ fn triple_to_beat(t: [i64; 3]) -> Beat {
 }
 
 fn midpoint_beat(a: Beat, b: Beat) -> Beat {
+    lerp_beat(a, b, 1, 2)
+}
+
+fn lerp_beat(a: Beat, b: Beat, step: usize, total: usize) -> Beat {
+    if step == 0 {
+        return a;
+    }
+    if step >= total {
+        return b;
+    }
     let a_den = a.den.max(1) as i128;
     let b_den = b.den.max(1) as i128;
-    let a_num = a.num as i128;
-    let b_num = b.num as i128;
-    let num = a_num * b_den + b_num * a_den;
-    let den = 2 * a_den * b_den;
+    let t_den = total as i128;
+    let s = step as i128;
+    let num = (a.num as i128) * b_den * (t_den - s) + (b.num as i128) * a_den * s;
+    let den = a_den * b_den * t_den;
     let g = gcd_i128(num.abs(), den);
     let r_num = num / g;
     let r_den = (den / g).clamp(1, i64::MAX as i128);
@@ -717,7 +938,7 @@ fn srgb_rgba_any_to_linear(c: [f64; 4]) -> LinearColor {
 }
 
 fn easing_spec_from_raw(
-    easing_type: u8,
+    easing_type: i64,
     easing_left: f64,
     easing_right: f64,
     bezier: u8,
@@ -730,8 +951,12 @@ fn easing_spec_from_raw(
         pts = [p[0], p[1], p[2], p[3]];
     }
     let has_bezier = bezier == 1 && bezier_points.is_some_and(|p| p.len() >= 4);
+    let kind = u8::try_from(easing_type)
+        .ok()
+        .filter(|&k| (1..=28).contains(&k))
+        .unwrap_or(1);
     EasingSpec {
-        kind: easing_type,
+        kind,
         left: easing_left,
         right: easing_right,
         bezier: has_bezier,
@@ -747,11 +972,15 @@ fn push_keyframe_f64(
     ease: Ease,
     er: Option<[f64; 2]>,
 ) {
+    let prev_is_step = keys.len() >= 2 && keys[keys.len() - 2].ease == Some(Ease::Step);
     if let Some(last) = keys.last_mut()
         && (last.at.as_f64() - at.as_f64()).abs() <= 1e-11
     {
-        if last.incoming.is_none() && (last.value - val).abs() > 1e-12 {
+        if !prev_is_step && last.incoming.is_none() && (last.value - val).abs() > 1e-12 {
             last.incoming = Some(last.value);
+        }
+        if prev_is_step {
+            last.incoming = None;
         }
         last.value = val;
         last.ease = Some(ease);
@@ -780,11 +1009,15 @@ fn push_keyframe_color(
             && (a.b - b.b).abs() <= 1e-9
             && (a.a - b.a).abs() <= 1e-9
     };
+    let prev_is_step = keys.len() >= 2 && keys[keys.len() - 2].ease == Some(Ease::Step);
     if let Some(last) = keys.last_mut()
         && (last.at.as_f64() - at.as_f64()).abs() <= 1e-11
     {
-        if last.incoming.is_none() && !close(last.value, val) {
+        if !prev_is_step && last.incoming.is_none() && !close(last.value, val) {
             last.incoming = Some(last.value);
+        }
+        if prev_is_step {
+            last.incoming = None;
         }
         last.value = val;
         last.ease = Some(ease);
@@ -844,60 +1077,6 @@ fn emit_eased_beat_subsegment_f64(
     } else {
         push_keyframe_f64(keys, KeyAt::Beat(ka), ya, Ease::Linear, None);
         let _ = yb;
-    }
-}
-
-fn lerp_linear_color(a: LinearColor, b: LinearColor, k: f64) -> LinearColor {
-    LinearColor {
-        r: (a.r + (b.r - a.r) * k).clamp(0.0, 1.0),
-        g: (a.g + (b.g - a.g) * k).clamp(0.0, 1.0),
-        b: (a.b + (b.b - a.b) * k).clamp(0.0, 1.0),
-        a: (a.a + (b.a - a.a) * k).clamp(0.0, 1.0),
-    }
-}
-
-fn emit_eased_beat_subsegment_color(
-    keys: &mut Vec<Keyframe<LinearColor>>,
-    ka: Beat,
-    kb: Beat,
-    pa: f64,
-    pb: f64,
-    c0: LinearColor,
-    c1: LinearColor,
-    spec: EasingSpec,
-    native_ease: Ease,
-    depth: u8,
-) {
-    let ya = lerp_linear_color(c0, c1, spec.evaluate(pa));
-    let (base_l, base_r) = if spec.bezier {
-        (0.0, 1.0)
-    } else {
-        (spec.left, spec.right)
-    };
-    let sub_l = (base_l + (base_r - base_l) * pa).clamp(0.0, 1.0);
-    let sub_r = (base_l + (base_r - base_l) * pb).clamp(sub_l, 1.0);
-
-    if native_ease == Ease::Linear || (sub_r - sub_l) <= 1e-12 {
-        push_keyframe_color(keys, KeyAt::Beat(ka), ya, Ease::Linear, None);
-        return;
-    }
-
-    let fa = eval_raw_ease(native_ease, sub_l);
-    let fb = eval_raw_ease(native_ease, sub_r);
-    if (fb - fa).abs() >= 1e-5 {
-        let er = if sub_l > 1e-9 || sub_r < 1.0 - 1e-9 {
-            Some([sub_l, sub_r])
-        } else {
-            None
-        };
-        push_keyframe_color(keys, KeyAt::Beat(ka), ya, native_ease, er);
-    } else if depth < 4 && kb > ka {
-        let km = midpoint_beat(ka, kb);
-        let pm = 0.5 * (pa + pb);
-        emit_eased_beat_subsegment_color(keys, ka, km, pa, pm, c0, c1, spec, native_ease, depth + 1);
-        emit_eased_beat_subsegment_color(keys, km, kb, pm, pb, c0, c1, spec, native_ease, depth + 1);
-    } else {
-        push_keyframe_color(keys, KeyAt::Beat(ka), ya, Ease::Linear, None);
     }
 }
 
@@ -1098,6 +1277,17 @@ fn convert_float_track_to_source(
     }))
 }
 
+fn lerp_srgb255_to_linear(s0: [f64; 3], s1: [f64; 3], p: f64) -> LinearColor {
+    srgb255_to_linear(
+        [
+            s0[0] + (s1[0] - s0[0]) * p,
+            s0[1] + (s1[1] - s0[1]) * p,
+            s0[2] + (s1[2] - s0[2]) * p,
+        ],
+        1.0,
+    )
+}
+
 fn convert_color_events(
     events: &[RawColorEvent],
     line_timeline: &MusicalTimeline,
@@ -1113,6 +1303,8 @@ fn convert_color_events(
         eb: Beat,
         t0: f64,
         t1: f64,
+        srgb0: [f64; 3],
+        srgb1: [f64; 3],
         c0: LinearColor,
         c1: LinearColor,
         spec: EasingSpec,
@@ -1137,6 +1329,8 @@ fn convert_color_events(
             eb,
             t0,
             t1,
+            srgb0: ev.start,
+            srgb1: ev.end,
             c0: srgb255_to_linear(ev.start, 1.0),
             c1: srgb255_to_linear(ev.end, 1.0),
             spec,
@@ -1144,6 +1338,11 @@ fn convert_color_events(
         });
     }
     sorted.sort_by(|a, b| a.sb.cmp(&b.sb).then_with(|| a.idx.cmp(&b.idx)));
+
+    // RPE colorEvents interpolate in sRGB while pzc/1 ColorTrack interpolates in linear light.
+    // Sample non-constant transitions into 8 piecewise-linear segments so linear interpolation
+    // reproduces RPE sRGB curves within < 0.6/255 without adding RPE-specific color modes to pzc/1.
+    const SRGB_COLOR_SUBSTEPS: usize = 8;
 
     let mut keys: Vec<Keyframe<LinearColor>> = Vec::with_capacity(sorted.len() * 2);
     if use_beat {
@@ -1158,14 +1357,16 @@ fn convert_color_events(
                 _ => ev.eb,
             };
             let full_dur = ev.t1 - ev.t0;
-            if effective_eb <= ev.sb || full_dur <= 1e-12 {
+            let is_const = (ev.srgb0[0] - ev.srgb1[0]).abs() <= 1e-6
+                && (ev.srgb0[1] - ev.srgb1[1]).abs() <= 1e-6
+                && (ev.srgb0[2] - ev.srgb1[2]).abs() <= 1e-6;
+            if is_const || effective_eb <= ev.sb || full_dur <= 1e-12 {
                 push_keyframe_color(&mut keys, KeyAt::Beat(ev.sb), ev.c0, Ease::Step, None);
-                if effective_eb > ev.sb {
+                if effective_eb > ev.sb && !is_const {
                     push_keyframe_color(&mut keys, KeyAt::Beat(effective_eb), ev.c1, Ease::Step, None);
                 }
                 continue;
             }
-            let native_ease = rpe_easing_to_pzc_ease(&ev.spec);
             let mut knots = vec![ev.sb];
             for &k in bpm_knots {
                 if k > ev.sb && k < effective_eb {
@@ -1179,18 +1380,13 @@ fn convert_color_events(
                 let tb = line_timeline.tempo_map().beat_to_time(kb).as_secs_f64() + origin_sec;
                 let pa = ((ta - ev.t0) / full_dur).clamp(0.0, 1.0);
                 let pb = ((tb - ev.t0) / full_dur).clamp(pa, 1.0);
-                emit_eased_beat_subsegment_color(
-                    &mut keys,
-                    ka,
-                    kb,
-                    pa,
-                    pb,
-                    ev.c0,
-                    ev.c1,
-                    ev.spec,
-                    native_ease,
-                    0,
-                );
+                for s in 0..SRGB_COLOR_SUBSTEPS {
+                    let f = s as f64 / SRGB_COLOR_SUBSTEPS as f64;
+                    let key_at = KeyAt::Beat(lerp_beat(ka, kb, s, SRGB_COLOR_SUBSTEPS));
+                    let p = pa + (pb - pa) * f;
+                    let col = lerp_srgb255_to_linear(ev.srgb0, ev.srgb1, ev.spec.evaluate(p));
+                    push_keyframe_color(&mut keys, key_at, col, Ease::Linear, None);
+                }
             }
             let end_t = line_timeline
                 .tempo_map()
@@ -1198,7 +1394,7 @@ fn convert_color_events(
                 .as_secs_f64()
                 + origin_sec;
             let p_end = ((end_t - ev.t0) / full_dur).clamp(0.0, 1.0);
-            let c_end = lerp_linear_color(ev.c0, ev.c1, ev.spec.evaluate(p_end));
+            let c_end = lerp_srgb255_to_linear(ev.srgb0, ev.srgb1, ev.spec.evaluate(p_end));
             push_keyframe_color(&mut keys, KeyAt::Beat(effective_eb), c_end, Ease::Step, None);
         }
         return Some(PColor::Source(Source::Track(Track {
@@ -1219,28 +1415,25 @@ fn convert_color_events(
         };
         let full_dur = ev.t1 - ev.t0;
         let eff_dur = eff_t1 - ev.t0;
-        if eff_dur <= 1e-9 || full_dur <= 1e-9 {
+        let is_const = (ev.srgb0[0] - ev.srgb1[0]).abs() <= 1e-6
+            && (ev.srgb0[1] - ev.srgb1[1]).abs() <= 1e-6
+            && (ev.srgb0[2] - ev.srgb1[2]).abs() <= 1e-6;
+        if is_const || eff_dur <= 1e-9 || full_dur <= 1e-9 {
             push_keyframe_color(&mut keys, KeyAt::Number(ev.t0), ev.c0, Ease::Step, None);
-            if eff_dur > 1e-9 {
+            if eff_dur > 1e-9 && !is_const {
                 push_keyframe_color(&mut keys, KeyAt::Number(eff_t1), ev.c1, Ease::Step, None);
             }
             continue;
         }
-        let native_ease = rpe_easing_to_pzc_ease(&ev.spec);
         let p_end = (eff_dur / full_dur).clamp(0.0, 1.0);
-        let (base_l, base_r) = if ev.spec.bezier {
-            (0.0, 1.0)
-        } else {
-            (ev.spec.left, ev.spec.right)
-        };
-        let sub_r = (base_l + (base_r - base_l) * p_end).clamp(base_l, 1.0);
-        let er = if native_ease != Ease::Linear && (base_l > 1e-9 || sub_r < 1.0 - 1e-9) {
-            Some([base_l, sub_r])
-        } else {
-            None
-        };
-        let c_end = lerp_linear_color(ev.c0, ev.c1, ev.spec.evaluate(p_end));
-        push_keyframe_color(&mut keys, KeyAt::Number(ev.t0), ev.c0, native_ease, er);
+        for s in 0..SRGB_COLOR_SUBSTEPS {
+            let f = s as f64 / SRGB_COLOR_SUBSTEPS as f64;
+            let t = ev.t0 + eff_dur * f;
+            let p = p_end * f;
+            let col = lerp_srgb255_to_linear(ev.srgb0, ev.srgb1, ev.spec.evaluate(p));
+            push_keyframe_color(&mut keys, KeyAt::Number(t), col, Ease::Linear, None);
+        }
+        let c_end = lerp_srgb255_to_linear(ev.srgb0, ev.srgb1, ev.spec.evaluate(p_end));
         push_keyframe_color(&mut keys, KeyAt::Number(eff_t1), c_end, Ease::Step, None);
     }
     Some(PColor::Source(Source::Track(Track {
@@ -1352,7 +1545,6 @@ fn convert_text_events(
     registered_fonts: &mut HashMap<String, String>,
     report: &mut RpeMigrationReport,
 ) -> Result<(Source<String>, Option<Source<String>>), ModeError> {
-    use super::ir::TextTrack;
     let track = TextTrack::new(raw.iter().map(|event| event.to_event(timeline)).collect());
     let ptr = format!("{line_ptr}/extended/textEvents");
 
@@ -1491,7 +1683,11 @@ fn build_distance_control_track(
             if !it.x.is_finite() || !v.is_finite() {
                 return None;
             }
-            Some((it.x.max(0.0), v, it.easing))
+            let e_u8 = u8::try_from(it.easing)
+                .ok()
+                .filter(|&k| (1..=28).contains(&k))
+                .unwrap_or(1);
+            Some((it.x.max(0.0), v, e_u8))
         })
         .collect();
     if pts.is_empty() || pts.iter().all(|p| (p.1 - default_raw).abs() <= 1e-9) {
@@ -1507,6 +1703,14 @@ fn build_distance_control_track(
         } else {
             dedup.push(p);
         }
+    }
+
+    // RPE stores the governing easing for segment [i, i+1] on node `i + 1`; shift onto node `i`.
+    for i in 0..dedup.len().saturating_sub(1) {
+        dedup[i].2 = dedup[i + 1].2;
+    }
+    if let Some(last) = dedup.last_mut() {
+        last.2 = 1;
     }
 
     let mut keys: Vec<Keyframe<f64>> = Vec::with_capacity(dedup.len() * 2);
@@ -1586,15 +1790,34 @@ fn normalize_subdir_asset_path(subdir: &str, raw_path: &str, fallback_name: &str
     }
 }
 
-fn map_attach_ui(raw: &str) -> Option<Vec<HudSlot>> {
+fn scale_pnumber_by_rpe_x(p: PNumber) -> PNumber {
+    let mul_layer = NumberLayer {
+        id: "rpe_x".to_string(),
+        op: LayerOp::Multiply,
+        weight: None,
+        value: Source::Expr("vars.rpe_x_scale".to_string()),
+    };
+    match p {
+        PNumber::Source(base) => PNumber::Layered {
+            base,
+            layers: vec![mul_layer],
+        },
+        PNumber::Layered { base, mut layers } => {
+            layers.push(mul_layer);
+            PNumber::Layered { base, layers }
+        }
+    }
+}
+
+fn map_attach_ui(raw: &str) -> Option<HudSlot> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "pause" => Some(vec![HudSlot::Pause]),
-        "combonumber" => Some(vec![HudSlot::ComboNumber]),
-        "combo" => Some(vec![HudSlot::Combo]),
-        "score" => Some(vec![HudSlot::Score, HudSlot::Accuracy]),
-        "bar" => Some(vec![HudSlot::Bar]),
-        "name" => Some(vec![HudSlot::Name]),
-        "level" => Some(vec![HudSlot::Level]),
+        "pause" => Some(HudSlot::Pause),
+        "combonumber" => Some(HudSlot::ComboNumber),
+        "combo" => Some(HudSlot::Combo),
+        "score" => Some(HudSlot::Score),
+        "bar" => Some(HudSlot::Bar),
+        "name" => Some(HudSlot::Name),
+        "level" => Some(HudSlot::Level),
         _ => None,
     }
 }
@@ -1898,7 +2121,12 @@ pub fn migrate_rpe_to_pzc_with_files(
         ShapeSpec {
             transform: TransformSpec::default(),
             kind: ShapeKindSpec::Rect {
-                size: PVec2::Source(Vec2Source::Const([4000.0, 7.5])),
+                size: PVec2::Source(Vec2Source::Split {
+                    x: Box::new(PNumber::Source(Source::Expr(
+                        "4000 * vars.rpe_x_scale".to_string(),
+                    ))),
+                    y: Box::new(PNumber::Source(Source::Const(5.0))),
+                }),
                 edge: EdgeKind::Closed,
             },
         },
@@ -1920,6 +2148,12 @@ pub fn migrate_rpe_to_pzc_with_files(
 
     let mut scrolls: BTreeMap<String, ScrollSpec> = BTreeMap::new();
     let mut vars: BTreeMap<String, TypedProperty> = BTreeMap::new();
+    vars.insert(
+        "rpe_x_scale".to_string(),
+        TypedProperty::Number(PNumber::Source(Source::Expr(
+            "stage.width / 1350".to_string(),
+        ))),
+    );
     let mut nodes: Vec<NodeSpec> = Vec::new();
     let mut animators: Vec<AnimatorSpec> = Vec::new();
     let mut registered_textures: HashMap<String, String> = HashMap::new();
@@ -1927,9 +2161,62 @@ pub fn migrate_rpe_to_pzc_with_files(
     let mut registered_fonts: HashMap<String, String> = HashMap::new();
     let mut registered_shaders: HashMap<String, (String, Option<CompiledCustomShader>)> =
         HashMap::new();
-    let mut claimed_hud_slots: HashSet<HudSlot> = HashSet::new();
     let mut used_cover_above = false;
     let mut used_cover_below = false;
+
+    // Pre-scan `extra.json` video attachments so judge lines know `appearanceOnAttach` and
+    // whether raw scale vars are needed before translating lines.
+    let mut line_has_video_attach = vec![false; raw.judge_line_list.len()];
+    let mut line_needs_raw_scale = vec![false; raw.judge_line_list.len()];
+    if let Some(ex) = raw_extra.as_ref() {
+        for v_val in &ex.videos {
+            if let Ok(rv) = serde_json::from_value::<RawExtraVideo>(v_val.clone())
+                && !rv.path.trim().is_empty()
+                && let Some(att) = rv.attach.as_ref()
+                && let Some(line_i) = att.line
+                && line_i >= 0
+                && (line_i as usize) < raw.judge_line_list.len()
+            {
+                let li = line_i as usize;
+                line_has_video_attach[li] = true;
+                if att.scale_x_mode.unwrap_or(0) != 0 || att.scale_y_mode.unwrap_or(0) != 0 {
+                    line_needs_raw_scale[li] = true;
+                }
+            }
+        }
+    }
+
+    // Pre-scan `attachUI` claims: last line claiming each slot wins (matching RPE/PhiZone).
+    let mut attach_ui_owner: HashMap<HudSlot, usize> = HashMap::new();
+    for (line_idx, rl) in raw.judge_line_list.iter().enumerate() {
+        if let Some(slot) = rl.attach_ui.as_deref().and_then(map_attach_ui) {
+            if let Some(prev) = attach_ui_owner.insert(slot, line_idx) {
+                report.push(
+                    DiagSeverity::Warning,
+                    "duplicate-attach-ui",
+                    format!("/judgeLineList/{prev}/attachUI"),
+                    format!(
+                        "duplicate attachUI slot {:?} overridden by later line {line_idx} (last-line-wins)",
+                        slot
+                    ),
+                );
+            }
+        }
+    }
+    for &owner in attach_ui_owner.values() {
+        line_needs_raw_scale[owner] = true;
+    }
+
+    struct LineMigrateMeta {
+        base_w_rpe: f64,
+        has_custom_tex: bool,
+        appearance_on_attach: u8,
+        has_color_events: bool,
+        alpha_var: Option<String>,
+        scale_x_var: Option<String>,
+        scale_y_var: Option<String>,
+    }
+    let mut line_meta: Vec<LineMigrateMeta> = Vec::with_capacity(raw.judge_line_list.len());
 
     let rpe_version = raw.meta.rpe_version.unwrap_or(170);
 
@@ -2045,7 +2332,7 @@ pub fn migrate_rpe_to_pzc_with_files(
             }
         }
 
-        let pos_x = combine_number_layers(mx_layers, 0.0);
+        let pos_x = combine_number_layers(mx_layers, 0.0).map(scale_pnumber_by_rpe_x);
         let pos_y = combine_number_layers(my_layers, 0.0);
         let rail_pos = match (pos_x, pos_y) {
             (None, None) => None,
@@ -2145,12 +2432,74 @@ pub fn migrate_rpe_to_pzc_with_files(
         let has_below_notes = rl
             .notes
             .as_deref()
-            .is_some_and(|ns| ns.iter().any(|n| n.above == 2));
+            .is_some_and(|ns| ns.iter().any(|n| n.above != 1));
 
-        // Migrate `inclineEvents` (only when non-zero) and the 5 distance control curves via Member animators.
-        let line_note_tag = format!("line_{line_idx}_notes");
-        let mut needs_note_tag = false;
-        let mut note_anim_ops: Vec<AnimatorOpSpec> = Vec::new();
+        // Resolve custom texture/sprite metadata early so `scaleOnNotes`, `anchor`, and `video.attach`
+        // all share exact texture dimensions.
+        let is_custom_tex =
+            !has_text && !rl.texture.eq_ignore_ascii_case("line.png") && !rl.texture.trim().is_empty();
+        let tex_path = rl.texture.trim().to_string();
+        let animated_atlas = if is_custom_tex && has_gif {
+            source_files
+                .and_then(|files| lookup_source_file(files, &tex_path))
+                .and_then(|bytes| AnimatedTextureAtlas::try_from_bytes(bytes).ok().flatten())
+        } else {
+            None
+        };
+        let custom_tex_dims: Option<[f64; 2]> = if let Some(ref atlas) = animated_atlas {
+            Some([atlas.frame_w as f64, atlas.frame_h as f64])
+        } else if is_custom_tex {
+            source_files
+                .and_then(|files| lookup_source_file(files, &tex_path))
+                .and_then(|bytes| TextureData::image_dimensions(bytes).ok())
+                .map(|[w, h]| [w.max(1) as f64, h.max(1) as f64])
+        } else {
+            None
+        };
+        let base_line_w_rpe = if is_custom_tex {
+            custom_tex_dims
+                .map(|d| d[0])
+                .unwrap_or(RPE_DESIGN_WIDTH as f64)
+        } else {
+            4000.0
+        };
+        let base_line_h_rpe = if is_custom_tex {
+            custom_tex_dims
+                .map(|d| d[1])
+                .unwrap_or(RPE_DESIGN_HEIGHT as f64)
+        } else {
+            5.0
+        };
+
+        let need_scale_vars = rl.scale_on_notes == 1
+            || rl.scale_on_notes == 2
+            || line_needs_raw_scale[line_idx]
+            || rl.attach_ui.is_some()
+            || (!has_text && !is_custom_tex && scale_y_expr.is_some());
+        let scale_x_var = if need_scale_vars && let Some(sx) = scale_x_expr.clone() {
+            let vx = format!("line_{line_idx}_sx");
+            vars.insert(vx.clone(), TypedProperty::Number(sx));
+            Some(vx)
+        } else {
+            None
+        };
+        let scale_y_var = if need_scale_vars && let Some(sy) = scale_y_expr.clone() {
+            let vy = format!("line_{line_idx}_sy");
+            vars.insert(vy.clone(), TypedProperty::Number(sy));
+            Some(vy)
+        } else {
+            None
+        };
+
+        // Migrate `inclineEvents` (only when non-zero) and the 5 distance control curves via
+        // Member animators targeting plain notes ONLY (in RPE/PhiZone, Hold notes do not apply
+        // incline or distance controls; only `scaleOnNotes == 1` applies to both plain & Hold).
+        let line_plain_note_tag = format!("line_{line_idx}_plain_notes");
+        let line_scale_note_tag = format!("line_{line_idx}_scale_notes");
+        let mut needs_plain_note_tag = false;
+        let mut needs_scale_note_tag = false;
+        let mut plain_note_anim_ops: Vec<AnimatorOpSpec> = Vec::new();
+        let mut scale_note_anim_ops: Vec<AnimatorOpSpec> = Vec::new();
 
         if let Some(incline_evs) = ext.and_then(|e| e.incline_events.as_deref())
             && incline_evs
@@ -2170,12 +2519,12 @@ pub fn migrate_rpe_to_pzc_with_files(
         {
             let inc_var = format!("line_{line_idx}_incline");
             vars.insert(inc_var.clone(), TypedProperty::Number(PNumber::Source(inc_src)));
-            needs_note_tag = true;
-            note_anim_ops.push(AnimatorOpSpec {
+            needs_plain_note_tag = true;
+            plain_note_anim_ops.push(AnimatorOpSpec {
                 channel: "look.offset".to_string(),
                 op: LayerOp::Add,
                 value: TypedProperty::Vec2(PVec2::Source(Vec2Source::Expr(format!(
-                    "vec2(tanTurns((base.transform.position.x / 675) * (-vars.{inc_var}) / 360) * abs(distance), 0)"
+                    "vec2(tanTurns((base.transform.position.x / (675 * vars.rpe_x_scale)) * (-vars.{inc_var}) / 360) * abs(distance) * vars.rpe_x_scale, 0)"
                 )))),
             });
         }
@@ -2184,8 +2533,8 @@ pub fn migrate_rpe_to_pzc_with_files(
             && let Some(tr) =
                 build_distance_control_track(ctrl, |c| c.alpha, |v| v.clamp(0.0, 1.0), 1.0, has_below_notes)
         {
-            needs_note_tag = true;
-            note_anim_ops.push(AnimatorOpSpec {
+            needs_plain_note_tag = true;
+            plain_note_anim_ops.push(AnimatorOpSpec {
                 channel: "opacity".to_string(),
                 op: LayerOp::Multiply,
                 value: TypedProperty::Number(PNumber::Source(tr)),
@@ -2195,8 +2544,8 @@ pub fn migrate_rpe_to_pzc_with_files(
             && let Some(tr) =
                 build_distance_control_track(ctrl, |c| c.pos, |v| v - 1.0, 1.0, has_below_notes)
         {
-            needs_note_tag = true;
-            note_anim_ops.push(AnimatorOpSpec {
+            needs_plain_note_tag = true;
+            plain_note_anim_ops.push(AnimatorOpSpec {
                 channel: "look.offset".to_string(),
                 op: LayerOp::Add,
                 value: TypedProperty::Vec2(PVec2::Source(Vec2Source::Split {
@@ -2217,8 +2566,8 @@ pub fn migrate_rpe_to_pzc_with_files(
             && let Some(tr) =
                 build_distance_control_track(ctrl, |c| c.size, |v| v, 1.0, has_below_notes)
         {
-            needs_note_tag = true;
-            note_anim_ops.push(AnimatorOpSpec {
+            needs_plain_note_tag = true;
+            plain_note_anim_ops.push(AnimatorOpSpec {
                 channel: "transform.scale".to_string(),
                 op: LayerOp::Multiply,
                 value: TypedProperty::Vec2(PVec2::Source(Vec2Source::Split {
@@ -2231,8 +2580,8 @@ pub fn migrate_rpe_to_pzc_with_files(
             && let Some(tr) =
                 build_distance_control_track(ctrl, |c| c.y, |v| 1.0 - v, 1.0, has_below_notes)
         {
-            needs_note_tag = true;
-            note_anim_ops.push(AnimatorOpSpec {
+            needs_plain_note_tag = true;
+            plain_note_anim_ops.push(AnimatorOpSpec {
                 channel: "look.offset".to_string(),
                 op: LayerOp::Add,
                 value: TypedProperty::Vec2(PVec2::Source(Vec2Source::Split {
@@ -2253,8 +2602,8 @@ pub fn migrate_rpe_to_pzc_with_files(
             && let Some(tr) =
                 build_distance_control_track(ctrl, |c| c.skew, |v| v, 0.0, has_below_notes)
         {
-            needs_note_tag = true;
-            note_anim_ops.push(AnimatorOpSpec {
+            needs_plain_note_tag = true;
+            plain_note_anim_ops.push(AnimatorOpSpec {
                 channel: "transform.skewX".to_string(),
                 op: LayerOp::Add,
                 value: TypedProperty::Number(PNumber::Layered {
@@ -2264,7 +2613,7 @@ pub fn migrate_rpe_to_pzc_with_files(
                         op: LayerOp::Multiply,
                         weight: None,
                         value: Source::Expr(
-                            "clamp(base.transform.position.x * if(distance >= 0, 1, -1), -75, 75)"
+                            "clamp((base.transform.position.x / vars.rpe_x_scale) * if(distance >= 0, 1, -1), -75, 75)"
                                 .to_string(),
                         ),
                     }],
@@ -2272,56 +2621,59 @@ pub fn migrate_rpe_to_pzc_with_files(
             });
         }
 
-        // Handle `scaleOnNotes` 1 (member animator) and 2 (`strip` clip mask) — never altering Note `hit`!
+        // Handle `scaleOnNotes` 1 (scale X position + note width on both plain & Hold) and 2 (`strip` clip mask).
         let mut line_clip_shape: Option<String> = None;
-        if (rl.scale_on_notes == 1 || rl.scale_on_notes == 2) && scale_x_expr.is_some() {
-            let vx = format!("line_{line_idx}_sx");
-            vars.insert(
-                vx.clone(),
-                TypedProperty::Number(scale_x_expr.clone().unwrap()),
-            );
-            if rl.scale_on_notes == 1 {
-                needs_note_tag = true;
-                note_anim_ops.push(AnimatorOpSpec {
-                    channel: "look.offset".to_string(),
-                    op: LayerOp::Add,
-                    value: TypedProperty::Vec2(PVec2::Source(Vec2Source::Expr(format!(
-                        "vec2(base.transform.position.x * (vars.{vx} - 1), 0)"
-                    )))),
-                });
-                note_anim_ops.push(AnimatorOpSpec {
-                    channel: "transform.scale".to_string(),
-                    op: LayerOp::Multiply,
-                    value: TypedProperty::Vec2(PVec2::Source(Vec2Source::Expr(format!(
-                        "vec2(vars.{vx}, 1)"
-                    )))),
-                });
-            } else if rl.scale_on_notes == 2 {
-                let sname = format!("line_{line_idx}_clip");
-                shapes.insert(
-                    sname.clone(),
-                    ShapeSpec {
-                        transform: TransformSpec::default(),
-                        kind: ShapeKindSpec::Strip {
-                            axis: Axis::X,
-                            half_width: PNumber::Source(Source::Expr(format!(
-                                "abs(vars.{vx}) * stage.width * 0.5"
-                            ))),
-                            edge: EdgeKind::Closed,
-                        },
+        if rl.scale_on_notes == 1
+            && let Some(ref vx) = scale_x_var
+        {
+            needs_scale_note_tag = true;
+            scale_note_anim_ops.push(AnimatorOpSpec {
+                channel: "look.offset".to_string(),
+                op: LayerOp::Add,
+                value: TypedProperty::Vec2(PVec2::Source(Vec2Source::Expr(format!(
+                    "vec2(base.transform.position.x * (vars.{vx} - 1), 0)"
+                )))),
+            });
+            scale_note_anim_ops.push(AnimatorOpSpec {
+                channel: "transform.scale".to_string(),
+                op: LayerOp::Multiply,
+                value: TypedProperty::Vec2(PVec2::Source(Vec2Source::Expr(format!(
+                    "vec2(abs(vars.{vx}), 1)"
+                )))),
+            });
+        } else if rl.scale_on_notes == 2 && !has_text {
+            let sname = format!("line_{line_idx}_clip");
+            let half_base = 0.5 * base_line_w_rpe;
+            let hw_expr = if let Some(ref vx) = scale_x_var {
+                format!("abs(vars.{vx}) * {half_base} * vars.rpe_x_scale")
+            } else {
+                format!("{half_base} * vars.rpe_x_scale")
+            };
+            shapes.insert(
+                sname.clone(),
+                ShapeSpec {
+                    transform: TransformSpec::default(),
+                    kind: ShapeKindSpec::Strip {
+                        axis: Axis::X,
+                        half_width: PNumber::Source(Source::Expr(hw_expr)),
+                        edge: EdgeKind::Closed,
                     },
-                );
-                line_clip_shape = Some(sname);
-            }
+                },
+            );
+            line_clip_shape = Some(sname);
         }
 
-        if !note_anim_ops.is_empty() && rl.notes.as_deref().is_some_and(|ns| !ns.is_empty()) {
+        let has_plain_notes = rl
+            .notes
+            .as_deref()
+            .is_some_and(|ns| ns.iter().any(|n| n.kind != 2));
+        if !plain_note_anim_ops.is_empty() && has_plain_notes {
             animators.push(AnimatorSpec {
                 id: format!("line_{line_idx}_note_controls"),
                 target: AnimatorTargetSpec {
                     ids: None,
                     kind: Some(NodeKindTag::Note),
-                    tag: Some(line_note_tag.clone()),
+                    tag: Some(line_plain_note_tag.clone()),
                     beats: None,
                 },
                 group_by: AnimatorGroupBy::None,
@@ -2330,7 +2682,25 @@ pub fn migrate_rpe_to_pzc_with_files(
                     op: SelectorOp::Replace,
                     weight: PNumber::Source(Source::Const(1.0)),
                 }],
-                ops: note_anim_ops,
+                ops: plain_note_anim_ops,
+            });
+        }
+        if !scale_note_anim_ops.is_empty() && rl.notes.as_deref().is_some_and(|ns| !ns.is_empty()) {
+            animators.push(AnimatorSpec {
+                id: format!("line_{line_idx}_scale_on_notes"),
+                target: AnimatorTargetSpec {
+                    ids: None,
+                    kind: Some(NodeKindTag::Note),
+                    tag: Some(line_scale_note_tag.clone()),
+                    beats: None,
+                },
+                group_by: AnimatorGroupBy::None,
+                sample: AnimatorSample::Member,
+                selectors: vec![AnimatorSelectorSpec {
+                    op: SelectorOp::Replace,
+                    weight: PNumber::Source(Source::Const(1.0)),
+                }],
+                ops: scale_note_anim_ops,
             });
         }
 
@@ -2359,7 +2729,27 @@ pub fn migrate_rpe_to_pzc_with_files(
         let ink_z = rl
             .z_index
             .unwrap_or_else(|| *z_order_map.get(&rl.z_order).unwrap_or(&2.0));
-        let ink_scale = match (scale_x_expr, scale_y_expr) {
+        let ink_sx = if let Some(ref vx) = scale_x_var {
+            Some(PNumber::Source(Source::Expr(format!("vars.{vx}"))))
+        } else {
+            scale_x_expr.clone()
+        };
+        let ink_sy = if let Some(ref vy) = scale_y_var {
+            if !has_text && !is_custom_tex {
+                // Match `line.png` thickness `(5.0 * sy).max(2.5)` when explicit `scaleYEvents` is present.
+                Some(PNumber::Source(Source::Expr(format!(
+                    "max(vars.{vy}, 0.5)"
+                ))))
+            } else {
+                Some(PNumber::Source(Source::Expr(format!("vars.{vy}"))))
+            }
+        } else if !has_text && !is_custom_tex {
+            // Default `line.png` scaleY is 1.35 when `scaleYEvents` is absent (PhiZone Player `Line.ts`).
+            Some(PNumber::Source(Source::Const(1.35)))
+        } else {
+            scale_y_expr.clone()
+        };
+        let ink_scale = match (ink_sx, ink_sy) {
             (None, None) => None,
             (sx, sy) => Some(PVec2::Source(Vec2Source::Split {
                 x: Box::new(sx.unwrap_or(PNumber::Source(Source::Const(1.0)))),
@@ -2374,50 +2764,84 @@ pub fn migrate_rpe_to_pzc_with_files(
             .filter_map(|l| l.alpha_events.as_deref())
             .flatten()
             .any(|e| e.start < 0.0 || e.end < 0.0);
-        if has_negative_alpha {
+        let raw_alpha_combined = combine_number_layers(alpha_layers, 1.0);
+        let (alpha_var, ink_opacity) = if has_negative_alpha {
             report.push(
                 DiagSeverity::Info,
                 "negative-alpha",
                 format!("{line_ptr}/eventLayers"),
-                "RPE negative alpha values clamped to opacity [0,1] on ink node",
+                "RPE negative alpha values preserved via visibility gate (`alpha >= 0`) and clamped opacity",
             );
-        }
-        let ink_opacity = combine_number_layers(alpha_layers, 1.0);
+            if let Some(raw_a) = raw_alpha_combined {
+                let av = format!("line_{line_idx}_alpha");
+                vars.insert(av.clone(), TypedProperty::Number(raw_a));
+                let op = Some(PNumber::Source(Source::Expr(format!(
+                    "clamp(vars.{av}, 0, 1)"
+                ))));
+                (Some(av), op)
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, raw_alpha_combined)
+        };
 
-        // Anchor conversion: `[(ax - 0.5) * W, (0.5 - ay) * H]`
+        // Anchor conversion: `[(ax - 0.5) * W, (0.5 - ay) * H]` relative to actual line/texture dims.
         let ink_anchor = if (rl.anchor[0] - 0.5).abs() > 1e-6 || (rl.anchor[1] - 0.5).abs() > 1e-6 {
-            Some(PVec2::Source(Vec2Source::Const([
-                (rl.anchor[0] - 0.5) * RPE_DESIGN_WIDTH as f64,
-                (0.5 - rl.anchor[1]) * RPE_DESIGN_HEIGHT as f64,
-            ])))
+            let ax_du = (rl.anchor[0] - 0.5) * base_line_w_rpe;
+            let ay_du = (0.5 - rl.anchor[1]) * base_line_h_rpe;
+            let ay_prop = if is_custom_tex {
+                PNumber::Source(Source::Expr(format!("{ay_du} * vars.rpe_x_scale")))
+            } else {
+                PNumber::Source(Source::Const(ay_du))
+            };
+            Some(PVec2::Source(Vec2Source::Split {
+                x: Box::new(PNumber::Source(Source::Expr(format!(
+                    "{ax_du} * vars.rpe_x_scale"
+                )))),
+                y: Box::new(ay_prop),
+            }))
         } else {
             None
         };
 
-        let is_attached_ui = rl.attach_ui.as_deref().and_then(map_attach_ui).is_some();
-        let (ink_visible, ink_tint) = if is_attached_ui {
+        let attached_ui_slot = rl.attach_ui.as_deref().and_then(map_attach_ui);
+        let is_attached_ui = attached_ui_slot.is_some();
+        let has_attach = is_attached_ui || line_has_video_attach[line_idx];
+        let (mut ink_visible, ink_tint) = if has_text {
+            (None, color_expr.clone())
+        } else if is_custom_tex {
+            let vis = if has_attach && rl.appearance_on_attach == 0 {
+                Some(Source::Const(false))
+            } else {
+                None
+            };
+            (vis, color_expr.clone())
+        } else if has_attach {
             match rl.appearance_on_attach {
-                0 => (Some(Source::Const(false)), color_expr),
-                1 => (
-                    None,
-                    color_expr.or(Some(PColor::Source(Source::Const(LinearColor::WHITE)))),
-                ),
+                0 => (Some(Source::Const(false)), color_expr.clone()),
+                1 => (None, color_expr.clone()),
                 2 => (
                     None,
-                    color_expr.or(Some(PColor::Source(Source::Expr(
+                    color_expr.clone().or(Some(PColor::Source(Source::Expr(
                         "mode.comboTint".to_string(),
                     )))),
                 ),
-                _ => (None, color_expr),
+                _ => (None, color_expr.clone()),
             }
         } else {
             (
                 None,
-                color_expr.or(Some(PColor::Source(Source::Expr(
+                color_expr.clone().or(Some(PColor::Source(Source::Expr(
                     "mode.comboTint".to_string(),
                 )))),
             )
         };
+        if ink_visible.is_none()
+            && let Some(ref av) = alpha_var
+        {
+            ink_visible = Some(Source::Expr(format!("vars.{av} >= 0")));
+        }
 
         let ink_kind = if has_text {
             let texts = ext.unwrap().text_events.as_deref().unwrap();
@@ -2435,7 +2859,9 @@ pub fn migrate_rpe_to_pzc_with_files(
                 content,
                 style: TextStyleSpec {
                     font: font_source,
-                    size: Some(PNumber::Source(Source::Const(48.0))),
+                    size: Some(PNumber::Source(Source::Expr(
+                        "50 * vars.rpe_x_scale".to_string(),
+                    ))),
                     align: Some(TextAlignSpec::Center),
                     ..Default::default()
                 },
@@ -2443,15 +2869,7 @@ pub fn migrate_rpe_to_pzc_with_files(
                 path: None,
                 runs: Vec::new(),
             }
-        } else if !rl.texture.eq_ignore_ascii_case("line.png") && !rl.texture.trim().is_empty() {
-            let tex_path = rl.texture.trim().to_string();
-            let animated_atlas = if has_gif {
-                source_files
-                    .and_then(|files| lookup_source_file(files, &tex_path))
-                    .and_then(|bytes| AnimatedTextureAtlas::try_from_bytes(bytes).ok().flatten())
-            } else {
-                None
-            };
+        } else if is_custom_tex {
             if let Some(atlas) = animated_atlas
                 && let Ok(png_bytes) = atlas.sheet.encode_png()
             {
@@ -2495,13 +2913,19 @@ pub fn migrate_rpe_to_pzc_with_files(
                         )
                     })
                     .map(PNumber::Source);
+                let fw = atlas.frame_w as f64;
+                let fh = atlas.frame_h as f64;
                 NodeKindSpec::Sprite {
                     source: sheet_id,
-                    size: PVec2::Source(Vec2Source::Const([
-                        RPE_DESIGN_WIDTH as f64,
-                        RPE_DESIGN_HEIGHT as f64,
-                    ])),
-                    fit: MediaFit::Contain,
+                    size: PVec2::Source(Vec2Source::Split {
+                        x: Box::new(PNumber::Source(Source::Expr(format!(
+                            "{fw} * vars.rpe_x_scale"
+                        )))),
+                        y: Box::new(PNumber::Source(Source::Expr(format!(
+                            "{fh} * vars.rpe_x_scale"
+                        )))),
+                    }),
+                    fit: MediaFit::Stretch,
                     sheet: SheetSpec { frames },
                     playback: PlaybackSpec {
                         speed: None,
@@ -2536,13 +2960,28 @@ pub fn migrate_rpe_to_pzc_with_files(
                         "RPE gifEvents present without multi-frame GIF/APNG bytes in source files; kept as static image",
                     );
                 }
+                let (img_size, img_fit) = if let Some([tw, th]) = custom_tex_dims {
+                    (
+                        PVec2::Source(Vec2Source::Split {
+                            x: Box::new(PNumber::Source(Source::Expr(format!(
+                                "{tw} * vars.rpe_x_scale"
+                            )))),
+                            y: Box::new(PNumber::Source(Source::Expr(format!(
+                                "{th} * vars.rpe_x_scale"
+                            )))),
+                        }),
+                        MediaFit::Stretch,
+                    )
+                } else {
+                    (
+                        PVec2::Source(Vec2Source::Expr("vec2(stage.width, stage.height)".to_string())),
+                        MediaFit::Contain,
+                    )
+                };
                 NodeKindSpec::Image {
                     source: asset_id,
-                    size: PVec2::Source(Vec2Source::Const([
-                        RPE_DESIGN_WIDTH as f64,
-                        RPE_DESIGN_HEIGHT as f64,
-                    ])),
-                    fit: MediaFit::Contain,
+                    size: img_size,
+                    fit: img_fit,
                 }
             }
         } else {
@@ -2567,7 +3006,7 @@ pub fn migrate_rpe_to_pzc_with_files(
             },
             z_index: Some(PNumber::Source(Source::Const(ink_z))),
             visible: ink_visible,
-            opacity: ink_opacity,
+            opacity: ink_opacity.clone(),
             tint: ink_tint,
             masks: Vec::new(),
             effects: Vec::new(),
@@ -2576,42 +3015,84 @@ pub fn migrate_rpe_to_pzc_with_files(
             kind: ink_kind,
         });
 
-        // AttachUI -> unique HUD slot nodes parented to rail.
-        if let Some(ref ui_raw) = rl.attach_ui
-            && let Some(slots) = map_attach_ui(ui_raw)
+        // AttachUI -> unique HUD slot node expressed purely via `pzc/1` stage-space expressions
+        // (relative offset from default corner anchor + line rail `worldPivot` & `worldRotation`,
+        // matching RPE / Phira / PhiZone Player semantics without altering `pzc/1` HUD semantics).
+        if let Some(slot) = attached_ui_slot
+            && attach_ui_owner.get(&slot).copied() == Some(line_idx)
         {
-            for slot in slots {
-                if claimed_hud_slots.insert(slot) {
-                    nodes.push(NodeSpec {
-                        id: format!("line_{line_idx}_hud_{:?}", slot).to_ascii_lowercase(),
-                        parent: Some(rail_id.clone()),
-                        tags: Vec::new(),
-                        transform: TransformSpec::default(),
-                        z_index: None,
-                        visible: None,
-                        opacity: None,
-                        tint: None,
-                        masks: Vec::new(),
-                        effects: Vec::new(),
-                        start: None,
-                        end: None,
-                        kind: NodeKindSpec::Hud {
-                            slot: slot.as_str().to_string(),
-                        },
-                    });
-                } else {
-                    report.push(
-                        DiagSeverity::Warning,
-                        "duplicate-attach-ui",
-                        format!("{line_ptr}/attachUI"),
-                        format!(
-                            "duplicate attachUI slot {:?} skipped (native allows one HUD node per slot)",
-                            slot
-                        ),
-                    );
-                }
-            }
+            vars.entry("rpe_ui_scale".to_string()).or_insert_with(|| {
+                TypedProperty::Number(PNumber::Source(Source::Expr(
+                    "min(stage.height / 1080, stage.width / 1440)".to_string(),
+                )))
+            });
+            let default_anchor_expr = match slot {
+                HudSlot::Bar => "vec2(-stage.width * 0.5, -stage.height * 0.5 + 5 * vars.rpe_ui_scale)",
+                HudSlot::Pause => "vec2(-stage.width * 0.5 + 53 * vars.rpe_ui_scale, -stage.height * 0.5 + 59.5 * vars.rpe_ui_scale)",
+                HudSlot::Score => "vec2(stage.width * 0.5 - 40 * vars.rpe_ui_scale, -stage.height * 0.5 + 65.5 * vars.rpe_ui_scale)",
+                HudSlot::ComboNumber => "vec2(0, -stage.height * 0.5 + 60 * vars.rpe_ui_scale)",
+                HudSlot::Combo => "vec2(0, -stage.height * 0.5 + 103.5 * vars.rpe_ui_scale)",
+                HudSlot::Name => "vec2(-stage.width * 0.5 + 44 * vars.rpe_ui_scale, stage.height * 0.5 - 50 * vars.rpe_ui_scale)",
+                HudSlot::Level => "vec2(stage.width * 0.5 - 42 * vars.rpe_ui_scale, stage.height * 0.5 - 50 * vars.rpe_ui_scale)",
+                HudSlot::Accuracy => "vec2(stage.width * 0.5 - 40 * vars.rpe_ui_scale, -stage.height * 0.5 + 99.5 * vars.rpe_ui_scale)",
+            };
+            let hud_pos = Some(PVec2::Source(Vec2Source::Expr(format!(
+                "{default_anchor_expr} + node.{rail_id}.worldPivot"
+            ))));
+            let hud_rot = Some(PNumber::Source(Source::Expr(format!(
+                "node.{rail_id}.worldRotation"
+            ))));
+            let hud_scale = match (&scale_x_var, &scale_y_var) {
+                (None, None) => None,
+                (sx, sy) => Some(PVec2::Source(Vec2Source::Split {
+                    x: Box::new(
+                        sx.as_ref()
+                            .map(|v| PNumber::Source(Source::Expr(format!("vars.{v}"))))
+                            .unwrap_or(PNumber::Source(Source::Const(1.0))),
+                    ),
+                    y: Box::new(
+                        sy.as_ref()
+                            .map(|v| PNumber::Source(Source::Expr(format!("vars.{v}"))))
+                            .unwrap_or(PNumber::Source(Source::Const(1.0))),
+                    ),
+                })),
+            };
+            let hud_visible = alpha_var
+                .as_ref()
+                .map(|av| Source::Expr(format!("vars.{av} >= 0")));
+            nodes.push(NodeSpec {
+                id: format!("line_{line_idx}_hud_{:?}", slot).to_ascii_lowercase(),
+                parent: None,
+                tags: Vec::new(),
+                transform: TransformSpec {
+                    position: hud_pos,
+                    rotation: hud_rot,
+                    scale: hud_scale,
+                    ..Default::default()
+                },
+                z_index: None,
+                visible: hud_visible,
+                opacity: ink_opacity.clone(),
+                tint: color_expr.clone(),
+                masks: Vec::new(),
+                effects: Vec::new(),
+                start: None,
+                end: None,
+                kind: NodeKindSpec::Hud {
+                    slot: slot.as_str().to_string(),
+                },
+            });
         }
+
+        line_meta.push(LineMigrateMeta {
+            base_w_rpe: base_line_w_rpe,
+            has_custom_tex: is_custom_tex,
+            appearance_on_attach: rl.appearance_on_attach,
+            has_color_events: color_expr.is_some(),
+            alpha_var: alpha_var.clone(),
+            scale_x_var: scale_x_var.clone(),
+            scale_y_var: scale_y_var.clone(),
+        });
 
         // Notes on this judge line.
         if let Some(raw_notes) = rl.notes.as_deref() {
@@ -2723,34 +3204,44 @@ pub fn migrate_rpe_to_pzc_with_files(
                     });
                 }
 
-                let mut note_visible = None;
-                if rl.is_cover != 0 {
+                let is_below = rn.above != 1;
+                let mut note_vis_exprs: Vec<String> = Vec::new();
+                if let Some(ref av) = alpha_var {
+                    note_vis_exprs.push(format!("vars.{av} >= 0"));
+                }
+                if rl.is_cover != 0 && (line_has_neg_speed || rn.speed < 0.0 || rn.y_offset < 0.0) {
                     if note_type == NoteType::Hold {
-                        let cover_shape = if rn.above == 2 {
+                        let (cover_shape, vis_cond) = if is_below {
                             used_cover_below = true;
-                            "rpe_cover_below"
+                            ("rpe_cover_below", "distance <= 0")
                         } else {
                             used_cover_above = true;
-                            "rpe_cover_above"
+                            ("rpe_cover_above", "distance >= 0")
                         };
                         note_masks.push(MaskSpec::Clip {
-                            region: Source::Const(RegionLiteral {
-                                shape: cover_shape.to_string(),
-                                space: Some(rail_id.clone()),
-                            }),
+                            region: Source::Expr(format!(
+                                "if({vis_cond}, place(shapes.rpe_plane, node.{rail_id}.world), place(shapes.{cover_shape}, node.{rail_id}.world))"
+                            )),
                             invert: None,
                         });
-                    } else if line_has_neg_speed || rn.speed < 0.0 || rn.y_offset < 0.0 {
-                        let expr = if rn.above == 2 {
-                            "deltaBeat <= 0 || distance <= 1"
+                    } else {
+                        let expr = if is_below {
+                            "(deltaBeat <= 0 || distance <= 1)"
                         } else {
-                            "deltaBeat <= 0 || distance >= -1"
+                            "(deltaBeat <= 0 || distance >= -1)"
                         };
-                        note_visible = Some(Source::Expr(expr.to_string()));
+                        note_vis_exprs.push(expr.to_string());
                     }
                 }
+                let note_visible = if is_attached_ui {
+                    Some(Source::Const(false))
+                } else if note_vis_exprs.is_empty() {
+                    None
+                } else {
+                    Some(Source::Expr(note_vis_exprs.join(" && ")))
+                };
 
-                let speed_sign = if rn.above == 2 { -1.0 } else { 1.0 };
+                let speed_sign = if is_below { -1.0 } else { 1.0 };
                 let note_mult = speed_sign * rn.speed;
                 let note_off = speed_sign * rn.y_offset * rn.speed;
 
@@ -2769,14 +3260,23 @@ pub fn migrate_rpe_to_pzc_with_files(
                     None
                 };
                 let note_pos = if rn.position_x.abs() > 1e-9 {
-                    Some(PVec2::Source(Vec2Source::Const([rn.position_x, 0.0])))
+                    Some(PVec2::Source(Vec2Source::Split {
+                        x: Box::new(PNumber::Source(Source::Expr(format!(
+                            "{} * vars.rpe_x_scale",
+                            rn.position_x
+                        )))),
+                        y: Box::new(PNumber::Source(Source::Const(0.0))),
+                    }))
                 } else {
                     None
                 };
 
                 let mut tags = Vec::new();
-                if needs_note_tag {
-                    tags.push(line_note_tag.clone());
+                if needs_plain_note_tag && note_type != NoteType::Hold {
+                    tags.push(line_plain_note_tag.clone());
+                }
+                if needs_scale_note_tag {
+                    tags.push(line_scale_note_tag.clone());
                 }
 
                 nodes.push(NodeSpec {
@@ -2848,9 +3348,9 @@ pub fn migrate_rpe_to_pzc_with_files(
     // 4. Translate `extra.json` videos and effects.
     if let Some(ex) = raw_extra {
         let (extra_timeline, extra_use_beat) =
-            match super::rpe_codec::parse_extra_bpm_changes(ex.bpm.as_ref()) {
-                super::rpe_codec::ExtraBpmParse::Absent => (global_timeline.clone(), true),
-                super::rpe_codec::ExtraBpmParse::Invalid => {
+            match parse_extra_bpm_changes(ex.bpm.as_ref()) {
+                ExtraBpmParse::Absent => (global_timeline.clone(), true),
+                ExtraBpmParse::Invalid => {
                     report.push(
                         DiagSeverity::Warning,
                         "extra-bpm-invalid",
@@ -2859,8 +3359,8 @@ pub fn migrate_rpe_to_pzc_with_files(
                     );
                     (global_timeline.clone(), true)
                 }
-                super::rpe_codec::ExtraBpmParse::Valid(changes) => {
-                    if super::rpe_codec::tempo_changes_equivalent(&changes, &global_tempo_changes) {
+                ExtraBpmParse::Valid(changes) => {
+                    if tempo_changes_equivalent(&changes, &global_tempo_changes) {
                         (global_timeline.clone(), true)
                     } else if let Ok(tm) = TempoMap::new(&changes, playless_core::MusicTime::ZERO) {
                         report.push(
@@ -2924,10 +3424,13 @@ pub fn migrate_rpe_to_pzc_with_files(
                 _ => MediaFit::Cover,
             };
 
+            let vid_node_id = format!("video_node_{v_idx}");
             let mut v_pos = None;
             let mut v_rot = None;
             let mut v_scale = None;
-            let mut v_opacity = rv.alpha.as_ref().and_then(|v| {
+            let mut v_visible = None;
+            let mut v_masks: Vec<MaskSpec> = Vec::new();
+            let raw_vid_alpha = rv.alpha.as_ref().and_then(|v| {
                 extract_effect_number(
                     v,
                     &extra_timeline,
@@ -2938,12 +3441,27 @@ pub fn migrate_rpe_to_pzc_with_files(
                     0.0,
                 )
             });
-            let mut v_tint = None;
+            let raw_vid_dim = rv.dim.as_ref().and_then(|v| {
+                extract_effect_number(
+                    v,
+                    &extra_timeline,
+                    &bpm_knots,
+                    extra_use_beat,
+                    origin_sec,
+                    1.0,
+                    0.0,
+                )
+            });
+            let mut v_opacity = raw_vid_alpha.clone();
+            let mut line_tint_expr: Option<String> = None;
+
             if let Some(att) = rv.attach.as_ref()
                 && let Some(line_i) = att.line
                 && line_i >= 0
                 && (line_i as usize) < raw.judge_line_list.len()
             {
+                let li = line_i as usize;
+                let lm = &line_meta[li];
                 let rail_ref = format!("line_{line_i}_rail");
                 let ink_ref = format!("line_{line_i}_ink");
                 let fx = att.position_x_factor.unwrap_or(1.0);
@@ -2951,6 +3469,10 @@ pub fn migrate_rpe_to_pzc_with_files(
                 let fr = att.rotation_factor.unwrap_or(1.0);
                 let fa = att.alpha_factor.unwrap_or(1.0);
                 let ft = att.tint_factor.unwrap_or(1.0);
+
+                if let Some(ref av) = lm.alpha_var {
+                    v_visible = Some(Source::Expr(format!("vars.{av} >= 0")));
+                }
                 if fx.abs() > 1e-9 || fy.abs() > 1e-9 {
                     v_pos = Some(PVec2::Source(Vec2Source::Expr(format!(
                         "node.{rail_ref}.worldPivot * vec2({fx}, {fy})"
@@ -2961,40 +3483,155 @@ pub fn migrate_rpe_to_pzc_with_files(
                         "node.{rail_ref}.worldRotation * {fr}"
                     ))));
                 }
-                if fa.abs() > 1e-9 {
-                    v_opacity = Some(PNumber::Source(Source::Expr(format!(
-                        "lerp(1, node.{ink_ref}.opacity, {fa})"
-                    ))));
+                // Match PhiZone-player & Phira: when `video.alpha` is explicitly supplied in
+                // `extra.json` (number or event track), it overrides attached line alpha.
+                if fa.abs() > 1e-9 && raw_vid_alpha.is_none() {
+                    let line_a_expr = format!("clamp(lerp(1, node.{ink_ref}.opacity, {fa}), 0, 1)");
+                    v_opacity = Some(PNumber::Source(Source::Expr(line_a_expr)));
                 }
-                if ft.abs() > 1e-9 {
+                if ft.abs() > 1e-9
+                    && (lm.has_color_events || (!lm.has_custom_tex && lm.appearance_on_attach == 2))
+                {
                     if (ft - 1.0).abs() <= 1e-9 {
-                        v_tint = Some(PColor::Source(Source::Expr(format!("node.{ink_ref}.tint"))));
+                        line_tint_expr = Some(format!("node.{ink_ref}.tint"));
                     } else {
                         vars.entry("rpe_white".to_string()).or_insert_with(|| {
                             TypedProperty::Color(PColor::Source(Source::Const(LinearColor::WHITE)))
                         });
-                        v_tint = Some(PColor::Source(Source::Expr(format!(
+                        line_tint_expr = Some(format!(
                             "lerp(vars.rpe_white, node.{ink_ref}.tint, {ft})"
+                        ));
+                    }
+                }
+
+                let sxm = att.scale_x_mode.unwrap_or(0);
+                let sym = att.scale_y_mode.unwrap_or(0);
+                let sx_expr = lm
+                    .scale_x_var
+                    .as_deref()
+                    .map(|v| format!("vars.{v}"))
+                    .unwrap_or_else(|| "1".to_string());
+                let sy_expr = lm
+                    .scale_y_var
+                    .as_deref()
+                    .map(|v| format!("vars.{v}"))
+                    .unwrap_or_else(|| "1".to_string());
+
+                if sxm != 0 || sym != 0 {
+                    let vx_scale = match sxm {
+                        1 => sx_expr.clone(),
+                        2 | 3 => format!("if({sx_expr} < 0, -1, 1)"),
+                        _ => "1".to_string(),
+                    };
+                    let vy_scale = match sym {
+                        1 => sy_expr.clone(),
+                        2 => format!("if({sy_expr} < 0, -1, 1)"),
+                        _ => "1".to_string(),
+                    };
+                    if vx_scale != "1" || vy_scale != "1" {
+                        v_scale = Some(PVec2::Source(Vec2Source::Expr(format!(
+                            "vec2({vx_scale}, {vy_scale})"
                         ))));
                     }
                 }
-                if att.scale_x_mode.unwrap_or(0) == 1 || att.scale_y_mode.unwrap_or(0) == 1 {
-                    let sx = if att.scale_x_mode.unwrap_or(0) == 1 {
-                        format!("node.{ink_ref}.transform.scale.x")
+
+                if sxm == 2 || sxm == 3 {
+                    let sname = format!("video_{v_idx}_clip_x");
+                    let hw_expr = if sxm == 2 {
+                        let half_w = 0.5 * lm.base_w_rpe;
+                        format!("abs({sx_expr}) * {half_w} * vars.rpe_x_scale")
                     } else {
-                        "1".to_string()
+                        format!("abs({sx_expr}) * stage.width * 0.5")
                     };
-                    let sy = if att.scale_y_mode.unwrap_or(0) == 1 {
-                        format!("node.{ink_ref}.transform.scale.y")
-                    } else {
-                        "1".to_string()
-                    };
-                    v_scale = Some(PVec2::Source(Vec2Source::Expr(format!("vec2({sx}, {sy})"))));
+                    shapes.insert(
+                        sname.clone(),
+                        ShapeSpec {
+                            transform: TransformSpec::default(),
+                            kind: ShapeKindSpec::Strip {
+                                axis: Axis::X,
+                                half_width: PNumber::Source(Source::Expr(hw_expr)),
+                                edge: EdgeKind::Closed,
+                            },
+                        },
+                    );
+                    v_masks.push(MaskSpec::Clip {
+                        region: Source::Const(RegionLiteral {
+                            shape: sname,
+                            space: None,
+                        }),
+                        invert: None,
+                    });
+                }
+                if sym == 2 {
+                    let sname = format!("video_{v_idx}_clip_y");
+                    shapes.insert(
+                        sname.clone(),
+                        ShapeSpec {
+                            transform: TransformSpec::default(),
+                            kind: ShapeKindSpec::Strip {
+                                axis: Axis::Y,
+                                half_width: PNumber::Source(Source::Expr(format!(
+                                    "abs({sy_expr}) * stage.height * 0.5"
+                                ))),
+                                edge: EdgeKind::Closed,
+                            },
+                        },
+                    );
+                    v_masks.push(MaskSpec::Clip {
+                        region: Source::Const(RegionLiteral {
+                            shape: sname,
+                            space: None,
+                        }),
+                        invert: None,
+                    });
                 }
             }
 
+            let v_tint = match (raw_vid_dim, line_tint_expr) {
+                (None, None) => None,
+                (None, Some(lt)) => Some(PColor::Source(Source::Expr(lt))),
+                (Some(PNumber::Source(Source::Const(d))), None) => {
+                    let d_clamped = d.clamp(0.0, 1.0);
+                    if d_clamped <= 1e-6 {
+                        None
+                    } else {
+                        let v = (1.0 - d_clamped) * 255.0;
+                        Some(PColor::Source(Source::Const(srgb255_to_linear(
+                            [v, v, v],
+                            1.0,
+                        ))))
+                    }
+                }
+                (Some(dim_num), base_lt) => {
+                    vars.entry("rpe_black".to_string()).or_insert_with(|| {
+                        TypedProperty::Color(PColor::Source(Source::Const(LinearColor {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 1.0,
+                        })))
+                    });
+                    let base_expr = match base_lt {
+                        Some(lt) => lt,
+                        None => {
+                            vars.entry("rpe_white".to_string()).or_insert_with(|| {
+                                TypedProperty::Color(PColor::Source(Source::Const(
+                                    LinearColor::WHITE,
+                                )))
+                            });
+                            "vars.rpe_white".to_string()
+                        }
+                    };
+                    let dim_var = format!("video_{v_idx}_dim");
+                    vars.insert(dim_var.clone(), TypedProperty::Number(dim_num));
+                    Some(PColor::Source(Source::Expr(format!(
+                        "lerp(vars.rpe_black, {base_expr}, clamp(1 - vars.{dim_var}, 0, 1))"
+                    ))))
+                }
+            };
+
             nodes.push(NodeSpec {
-                id: format!("video_node_{v_idx}"),
+                id: vid_node_id,
                 parent: None,
                 tags: Vec::new(),
                 transform: TransformSpec {
@@ -3004,19 +3641,18 @@ pub fn migrate_rpe_to_pzc_with_files(
                     ..Default::default()
                 },
                 z_index: Some(PNumber::Source(Source::Const(rv.z_index.unwrap_or(1.0)))),
-                visible: None,
+                visible: v_visible,
                 opacity: v_opacity,
                 tint: v_tint,
-                masks: Vec::new(),
+                masks: v_masks,
                 effects: Vec::new(),
                 start: Some(start_spec),
                 end: None,
                 kind: NodeKindSpec::Video {
                     source: vid_asset_id,
-                    size: PVec2::Source(Vec2Source::Const([
-                        RPE_DESIGN_WIDTH as f64,
-                        RPE_DESIGN_HEIGHT as f64,
-                    ])),
+                    size: PVec2::Source(Vec2Source::Expr(
+                        "vec2(stage.width, stage.height)".to_string(),
+                    )),
                     fit,
                     playback: PlaybackSpec {
                         speed: None,
@@ -3321,7 +3957,11 @@ pub fn migrate_rpe_to_pzc_with_files(
         timing: TimingSpec {
             mode: TimingModeSpec::Tempo {
                 origin: OriginSpec {
-                    beat: Beat::ZERO,
+                    beat: global_timeline
+                        .tempo_map()
+                        .segments()
+                        .first()
+                        .map_or(Beat::ZERO, |s| s.start_beat),
                     audio_ns: origin_ns,
                 },
                 points: tempo_points,
@@ -3356,14 +3996,40 @@ pub fn migrate_rpe_to_pzc_with_files(
 }
 
 /// Migrates an extracted [`RpeBundle`] into a self-contained `.pzp` (`pzp/1`) package archive,
-/// normalizing mismatched image extensions (e.g. PNG bytes stored under `.JPG`), optionally
-/// downscaling oversized textures to `max_texture_dim`, and computing `capabilities`, `budgets`,
-/// and `integrity.json`.
-pub fn pack_rpe_bundle_to_pzp(
+/// Migrates an [`RpeBundle`] into an in-memory [`crate::pzc::PhizoneBundle`] ready for
+/// [`NativePhigrosMode::from_bundle`] and [`crate::apply_pzc_bundle_assets`].
+///
+/// When `include_video_bytes` is `false` (for streaming web/mobile video hosts), video files
+/// are omitted from `PhizoneBundle.files` so hosts can stream them from `bundle.video_sources`.
+pub fn migrate_rpe_bundle_to_pzc_bundle(
     bundle: &RpeBundle,
     opts: &RpeMigrateOptions,
     max_texture_dim: Option<u32>,
-) -> Result<(Vec<u8>, RpeMigratedChart), ModeError> {
+    include_video_bytes: bool,
+) -> Result<(crate::pzc::PhizoneBundle, RpeMigratedChart), ModeError> {
+    let (migrated, package_files, chart_json, content_hash) =
+        collect_migrated_rpe_bundle(bundle, opts, max_texture_dim, include_video_bytes)?;
+    let pzc_bundle = crate::pzc::PhizoneBundle {
+        source_label: bundle
+            .title_override
+            .clone()
+            .or_else(|| migrated.project.meta.title.clone())
+            .unwrap_or_else(|| "migrated-rpe".to_string()),
+        chart_id: Some("main".to_string()),
+        entry_json: chart_json,
+        project: migrated.project.clone(),
+        files: package_files,
+        content_hash,
+    };
+    Ok((pzc_bundle, migrated))
+}
+
+fn collect_migrated_rpe_bundle(
+    bundle: &RpeBundle,
+    opts: &RpeMigrateOptions,
+    max_texture_dim: Option<u32>,
+    include_video_bytes: bool,
+) -> Result<(RpeMigratedChart, BTreeMap<String, Vec<u8>>, String, [u8; 32]), ModeError> {
     let mut source_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     if let Some((name, bytes)) = &bundle.audio {
         source_files.insert(name.clone(), bytes.clone());
@@ -3465,29 +4131,33 @@ pub fn pack_rpe_bundle_to_pzp(
                 lookup_source_file(&source_files, &orig_name).map(|b| b.to_vec())
             }
             AssetKind::Video => {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let norm_orig = orig_name.trim().replace('\\', "/");
-                    let norm_stripped = norm_orig.trim_start_matches('/');
-                    let found_vs = bundle.video_sources.get(norm_stripped).or_else(|| {
-                        bundle
-                            .video_sources
-                            .iter()
-                            .find(|(k, _)| {
-                                k.eq_ignore_ascii_case(norm_stripped)
-                                    || k.rsplit('/')
-                                        .next()
-                                        .is_some_and(|b| b.eq_ignore_ascii_case(norm_stripped))
-                            })
-                            .map(|(_, v)| v)
-                    });
-                    found_vs
-                        .and_then(|vs| vs.local_path())
-                        .and_then(|p| std::fs::read(p).ok())
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
+                if !include_video_bytes {
                     None
+                } else {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let norm_orig = orig_name.trim().replace('\\', "/");
+                        let norm_stripped = norm_orig.trim_start_matches('/');
+                        let found_vs = bundle.video_sources.get(norm_stripped).or_else(|| {
+                            bundle
+                                .video_sources
+                                .iter()
+                                .find(|(k, _)| {
+                                    k.eq_ignore_ascii_case(norm_stripped)
+                                        || k.rsplit('/')
+                                            .next()
+                                            .is_some_and(|b| b.eq_ignore_ascii_case(norm_stripped))
+                                })
+                                .map(|(_, v)| v)
+                        });
+                        found_vs
+                            .and_then(|vs| vs.local_path())
+                            .and_then(|p| std::fs::read(p).ok())
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        None
+                    }
                 }
             }
         };
@@ -3540,17 +4210,13 @@ pub fn pack_rpe_bundle_to_pzp(
         package_files.insert(final_path, bytes);
     }
 
-    // Recompile after any path/meta updates, then compute deterministic capabilities & budgets.
+    // Recompile after any path/meta updates, then compute deterministic content hash.
     migrated.compiled = compile_project(migrated.project.clone())
         .map_err(|d| ModeError(format!("pzc/1 recompile failed: {d}")))?;
-    let (capabilities, budgets) =
-        analyze_chart_capabilities_and_budgets(&migrated.compiled, &package_files)
-            .map_err(|d| ModeError(format!("pzc/1 capability/budget analysis failed: {d}")))?;
     let chart_json = migrated
         .project
         .to_json_pretty()
         .map_err(|d| ModeError(format!("pzc/1 serialize failed: {d}")))?;
-
     let ordered_assets: Vec<(&str, &str, &[u8])> = migrated
         .project
         .assets
@@ -3562,6 +4228,23 @@ pub fn pack_rpe_bundle_to_pzp(
         })
         .collect();
     let content_hash = compute_chart_content_hash(&chart_json, ordered_assets);
+    Ok((migrated, package_files, chart_json, content_hash))
+}
+
+/// Migrates an [`RpeBundle`] and packs it into a complete `.pzp` archive (`pzp/1`),
+/// normalizing mismatched image extensions (e.g. PNG bytes stored under `.JPG`), optionally
+/// downscaling oversized textures to `max_texture_dim`, and computing `capabilities`, `budgets`,
+/// and `integrity.json`.
+pub fn pack_rpe_bundle_to_pzp(
+    bundle: &RpeBundle,
+    opts: &RpeMigrateOptions,
+    max_texture_dim: Option<u32>,
+) -> Result<(Vec<u8>, RpeMigratedChart), ModeError> {
+    let (migrated, package_files, chart_json, content_hash) =
+        collect_migrated_rpe_bundle(bundle, opts, max_texture_dim, true)?;
+    let (capabilities, budgets) =
+        analyze_chart_capabilities_and_budgets(&migrated.compiled, &package_files)
+            .map_err(|d| ModeError(format!("pzc/1 capability/budget analysis failed: {d}")))?;
 
     let title = migrated
         .project
@@ -3879,7 +4562,7 @@ fn extract_effect_vec2_split(
         }
         let start_time = parse_triple_opt(obj.get("startTime")).unwrap_or([0, 0, 1]);
         let end_time = parse_triple_opt(obj.get("endTime")).unwrap_or(start_time);
-        let easing_type = obj.get("easingType").and_then(Value::as_u64).unwrap_or(1) as u8;
+        let easing_type = obj.get("easingType").and_then(Value::as_i64).unwrap_or(1);
         let easing_left = obj.get("easingLeft").and_then(Value::as_f64).unwrap_or(0.0);
         let easing_right = obj
             .get("easingRight")
@@ -3959,7 +4642,7 @@ fn extract_effect_vecn<const N: usize>(
         }
         let start_time = parse_triple_opt(obj.get("startTime")).unwrap_or([0, 0, 1]);
         let end_time = parse_triple_opt(obj.get("endTime")).unwrap_or(start_time);
-        let easing_type = obj.get("easingType").and_then(Value::as_u64).unwrap_or(1) as u8;
+        let easing_type = obj.get("easingType").and_then(Value::as_i64).unwrap_or(1);
         let easing_left = obj.get("easingLeft").and_then(Value::as_f64).unwrap_or(0.0);
         let easing_right = obj
             .get("easingRight")
@@ -4182,37 +4865,6 @@ fn normalize_judge_width(
     })
 }
 
-/// Builds a [`RpeCompatRunner`] in either [`RpeCompatMode::MigrateIntent`] (shared `pzc/1`
-/// [`NativePhigrosMode`]) or [`RpeCompatMode::HistoricalPlayless`] (`rpe_compat::PhigrosMode`).
-pub fn load_rpe_compat_runner(
-    chart_json: &str,
-    extra_json: Option<&str>,
-    compat_mode: RpeCompatMode,
-    migrate_opts: &RpeMigrateOptions,
-    native_cfg: NativePhigrosConfig,
-    legacy_cfg: LegacyPhigrosConfig,
-) -> Result<RpeCompatRunner, ModeError> {
-    let migrated = migrate_rpe_to_pzc(chart_json, extra_json, migrate_opts)?;
-    match compat_mode {
-        RpeCompatMode::MigrateIntent => Ok(RpeCompatRunner::Migrated {
-            mode: Box::new(NativePhigrosMode::from_compiled(
-                migrated.compiled,
-                native_cfg,
-            )),
-            report: migrated.report,
-        }),
-        RpeCompatMode::HistoricalPlayless => {
-            let mut report = migrated.report;
-            report.mode = "historical-playless".to_string();
-            let mode = LegacyPhigrosMode::from_rpe_json(chart_json, extra_json, legacy_cfg)?;
-            Ok(RpeCompatRunner::Historical {
-                mode: Box::new(mode),
-                report,
-            })
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use playless_core::MusicTime;
@@ -4300,8 +4952,9 @@ mod tests {
         let Some(PVec2::Source(Vec2Source::Split { x, .. })) = &rail.transform.position else {
             panic!("expected split pos");
         };
-        let PNumber::Source(Source::Track(tr)) = x.as_ref() else {
-            panic!("expected beat track");
+        let tr = match x.as_ref() {
+            PNumber::Source(Source::Track(tr)) | PNumber::Layered { base: Source::Track(tr), .. } => tr,
+            other => panic!("expected beat track, got {other:?}"),
         };
         assert_eq!(tr.over, TrackOver::Beat);
         assert!(tr.keys.iter().any(|k| k.ease == Some(Ease::EaseOutQuad)));
@@ -4471,15 +5124,6 @@ mod tests {
             },
         )
         .expect("native mode");
-        let mut leg_mode = LegacyPhigrosMode::from_rpe_json(
-            rpe_json,
-            None,
-            LegacyPhigrosConfig {
-                autoplay: true,
-                ..Default::default()
-            },
-        )
-        .expect("legacy mode");
 
         assert_eq!(rpe_mode.judge.playable_notes.len(), 2);
         assert_eq!(nat_mode.judge.playable_notes.len(), 2);
@@ -4510,11 +5154,9 @@ mod tests {
             };
             rpe_mode.step(&ctx, &[]);
             nat_mode.step(&ctx, &[]);
-            leg_mode.step(&ctx, &[]);
         }
         assert_eq!(rpe_mode.base_score(), 1_000_000);
         assert_eq!(nat_mode.base_score(), 1_000_000);
-        assert_eq!(leg_mode.score(), 1_000_000);
         assert_eq!(rpe_mode.judge.play_result().perfect, 2);
         assert_eq!(nat_mode.judge.play_result().perfect, 2);
     }
@@ -4544,7 +5186,6 @@ mod tests {
         }"#;
 
         let mig = migrate_rpe_to_pzc(rpe, None, &RpeMigrateOptions::default()).unwrap();
-        let legacy = crate::rpe_compat::parse_rpe_chart(rpe, None).unwrap();
 
         match &mig.project.timing.mode {
             TimingModeSpec::Tempo { origin, .. } => assert_eq!(origin.audio_ns, 125_000_000),
@@ -4553,22 +5194,12 @@ mod tests {
 
         let mode = NativePhigrosMode::from_compiled(mig.compiled, NativePhigrosConfig::default());
         let expected_sec = [1.25 + 0.125, 2.5 + 0.125, 5.0 + 0.125];
-        let legacy_sec: Vec<f64> = legacy
-            .notes
-            .iter()
-            .map(|n| n.hit_time_sec + 0.125)
-            .collect();
         for i in 0..3 {
             let nat_sec = mode.judge.playable_notes[i].info.at_ns as f64 * 1e-9;
             assert!(
                 (nat_sec - expected_sec[i]).abs() < 1e-6,
                 "note {i}: nat={nat_sec} expected={}",
                 expected_sec[i]
-            );
-            assert!(
-                (nat_sec - legacy_sec[i]).abs() < 1e-6,
-                "note {i}: nat={nat_sec} legacy={}",
-                legacy_sec[i]
             );
         }
 
@@ -4610,17 +5241,11 @@ mod tests {
         let down = tap_input(0.795, 1284.0, 540.0, PointerPhase::Down);
         let up = tap_input(0.805, 1284.0, 540.0, PointerPhase::Up);
 
-        let run_case = |fields: &str, mode: RpeCompatMode| -> (u32, u32, u32, u32) {
+        let run_case = |fields: &str| -> (u32, u32, u32, u32) {
             let json = make_rpe(fields);
-            let mut runner = load_rpe_compat_runner(
-                &json,
-                None,
-                mode,
-                &RpeMigrateOptions::default(),
-                NativePhigrosConfig::default(),
-                LegacyPhigrosConfig::default(),
-            )
-            .unwrap();
+            let mig = migrate_rpe_to_pzc(&json, None, &RpeMigrateOptions::default()).unwrap();
+            let mut mode =
+                NativePhigrosMode::from_compiled(mig.compiled, NativePhigrosConfig::default());
             for ms in (0..=1500).step_by(10) {
                 let t = MusicTime::from_millis(ms);
                 let prev = MusicTime::from_millis(ms.saturating_sub(10));
@@ -4637,43 +5262,14 @@ mod tests {
                     playback_rate: 1.0,
                     viewport: vp,
                 };
-                match &mut runner {
-                    RpeCompatRunner::Migrated { mode, .. } => {
-                        mode.step(&ctx, &evs);
-                    }
-                    RpeCompatRunner::Historical { mode, .. } => {
-                        mode.step(&ctx, &evs);
-                    }
-                }
+                mode.step(&ctx, &evs);
             }
-            match runner {
-                RpeCompatRunner::Migrated { mode, .. } => {
-                    let r = mode.judge.play_result();
-                    (r.perfect, r.good, r.bad, r.miss)
-                }
-                RpeCompatRunner::Historical { mode, .. } => {
-                    let r = mode.play_result();
-                    (r.perfect, r.good, r.bad, r.miss)
-                }
-            }
+            let r = mode.judge.play_result();
+            (r.perfect, r.good, r.bad, r.miss)
         };
 
-        assert_eq!(
-            run_case(r#", "judgeArea": 2.0"#, RpeCompatMode::MigrateIntent),
-            (0, 0, 0, 1)
-        );
-        assert_eq!(
-            run_case(r#", "judgeSize": 2.0"#, RpeCompatMode::MigrateIntent),
-            (0, 0, 0, 1)
-        );
-        assert_eq!(
-            run_case(r#", "judgeArea": 2.0"#, RpeCompatMode::HistoricalPlayless),
-            (0, 0, 0, 1)
-        );
-        assert_eq!(
-            run_case(r#", "judgeSize": 2.0"#, RpeCompatMode::HistoricalPlayless),
-            (0, 0, 1, 0)
-        );
+        assert_eq!(run_case(r#", "judgeArea": 2.0"#), (0, 0, 0, 1));
+        assert_eq!(run_case(r#", "judgeSize": 2.0"#), (0, 0, 0, 1));
 
         let mig_both = migrate_rpe_to_pzc(
             &make_rpe(r#", "judgeArea": 2.0, "judgeSize": 2.0"#),
@@ -4775,6 +5371,8 @@ mod tests {
             poses[l2_idx].world_rotation
         );
 
+        // Line 0 uses `line.png` (`4000 * rpe_x_scale` x `5.0`, scaled by default `sy = 1.35`)
+        // with anchor `[0.25, 1.0]`: local anchor is `(-1000 * rpe_x_scale, -2.5)`.
         let l0_ink = mig
             .project
             .nodes
@@ -4783,7 +5381,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             l0_ink.transform.anchor,
-            Some(PVec2::Source(Vec2Source::Const([-337.5, -450.0])))
+            Some(PVec2::Source(Vec2Source::Split {
+                x: Box::new(PNumber::Source(Source::Expr(
+                    "-1000 * vars.rpe_x_scale".to_string()
+                ))),
+                y: Box::new(PNumber::Source(Source::Const(-2.5))),
+            }))
         );
     }
 

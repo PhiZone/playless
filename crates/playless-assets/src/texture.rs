@@ -65,6 +65,18 @@ impl TextureData {
         })
     }
 
+    /// Reads image pixel dimensions `[width, height]` from encoded header bytes without
+    /// decoding the full pixel buffer.
+    pub fn image_dimensions(bytes: &[u8]) -> Result<[u32; 2], AssetError> {
+        let reader = image::ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| AssetError(format!("failed to guess image format: {e}")))?;
+        let (w, h) = reader
+            .into_dimensions()
+            .map_err(|e| AssetError(format!("failed to read image dimensions: {e}")))?;
+        Ok([w, h])
+    }
+
     /// Downscales this texture proportionally if either dimension exceeds `max_dim`,
     /// preserving aspect ratio and preventing GPU `max_texture_dimension_2d` panics.
     /// Returns `None` when the texture already fits within `max_dim`.

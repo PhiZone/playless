@@ -7,13 +7,16 @@ use crate::{
     VideoFrameSource, VideoMetadata,
 };
 
-/// Deterministic FFmpeg CLI subprocess decoder emitting raw `yuv420p` planes.
-/// Intended primarily for headless/offline rendering (`export-rpe-video`), where process
-/// isolation, frame-exact `-ss` seeking, and zero native build deps shine.
+/// Deterministic FFmpeg CLI subprocess decoder emitting raw `yuv420p` planes (or `rgba` when
+/// the input video stream carries an alpha channel, e.g. VP8/VP9 WebM with `alpha_mode=1`).
+/// Intended primarily for headless/offline rendering, where process isolation, frame-exact `-ss`
+/// seeking, and zero native build deps shine.
 pub struct FfmpegCliDecoder {
     path: PathBuf,
     ffmpeg_bin: String,
     meta: VideoMetadata,
+    has_alpha: bool,
+    input_decoder: Option<&'static str>,
     stream_fps: f64,
     pipe: Option<ActivePipe>,
     last_frame: Option<DecodedVideoFrame>,
@@ -55,7 +58,8 @@ impl FfmpegCliDecoder {
         if !path.is_file() {
             return Err(format!("video file not found: {}", path.display()));
         }
-        let meta = probe_video_metadata(path, ffprobe_bin, ffmpeg_bin)?;
+        let probed = probe_video_metadata(path, ffprobe_bin, ffmpeg_bin)?;
+        let meta = probed.meta;
         if meta.width == 0 || meta.height == 0 {
             return Err(format!("video has invalid dimensions: {}", path.display()));
         }
@@ -68,6 +72,8 @@ impl FfmpegCliDecoder {
             path: path.to_path_buf(),
             ffmpeg_bin: ffmpeg_bin.to_string(),
             meta,
+            has_alpha: probed.has_alpha,
+            input_decoder: probed.input_decoder,
             stream_fps,
             pipe: None,
             last_frame: None,
@@ -132,26 +138,46 @@ impl FfmpegCliDecoder {
         let uv_len = cw * ch;
 
         while let Some(mut pipe) = self.pipe.take() {
-            let mut y = vec![0u8; y_len];
-            let mut u = vec![0u8; uv_len];
-            let mut v = vec![0u8; uv_len];
-            let read_ok = read_exact_or_eof(&mut pipe.stdout, &mut y)
-                .and_then(|ok| {
-                    if ok {
-                        read_exact_or_eof(&mut pipe.stdout, &mut u)
-                    } else {
-                        Ok(false)
-                    }
+            let read_res: std::io::Result<Option<VideoFrameData>> = if self.has_alpha {
+                let mut rgba = vec![0u8; w * h * 4];
+                read_exact_or_eof(&mut pipe.stdout, &mut rgba).map(|ok| {
+                    ok.then_some(VideoFrameData::Rgba {
+                        rgba,
+                        stride: w * 4,
+                    })
                 })
-                .and_then(|ok| {
-                    if ok {
-                        read_exact_or_eof(&mut pipe.stdout, &mut v)
-                    } else {
-                        Ok(false)
-                    }
-                });
-            match read_ok {
-                Ok(true) => {
+            } else {
+                let mut y = vec![0u8; y_len];
+                let mut u = vec![0u8; uv_len];
+                let mut v = vec![0u8; uv_len];
+                read_exact_or_eof(&mut pipe.stdout, &mut y)
+                    .and_then(|ok| {
+                        if ok {
+                            read_exact_or_eof(&mut pipe.stdout, &mut u)
+                        } else {
+                            Ok(false)
+                        }
+                    })
+                    .and_then(|ok| {
+                        if ok {
+                            read_exact_or_eof(&mut pipe.stdout, &mut v)
+                        } else {
+                            Ok(false)
+                        }
+                    })
+                    .map(|ok| {
+                        ok.then_some(VideoFrameData::I420 {
+                            y,
+                            u,
+                            v,
+                            y_stride: w,
+                            u_stride: cw,
+                            v_stride: cw,
+                        })
+                    })
+            };
+            match read_res {
+                Ok(Some(data)) => {
                     let frame_idx = pipe.next_local_frame;
                     pipe.next_local_frame += 1;
                     pipe.last_emitted_idx = Some(frame_idx as i64);
@@ -161,14 +187,7 @@ impl FfmpegCliDecoder {
                         height: self.meta.height,
                         pts_sec,
                         color_space: self.meta.color_space,
-                        data: VideoFrameData::I420 {
-                            y,
-                            u,
-                            v,
-                            y_stride: w,
-                            u_stride: cw,
-                            v_stride: cw,
-                        },
+                        data,
                     };
                     self.last_frame = Some(frame);
                     self.pipe = Some(pipe);
@@ -176,7 +195,7 @@ impl FfmpegCliDecoder {
                         break;
                     }
                 }
-                Ok(false) => {
+                Ok(None) => {
                     pipe.stop();
                     self.eof = true;
                     break;
@@ -204,6 +223,10 @@ impl FfmpegCliDecoder {
         if anchor_sec > 0.0 {
             cmd.args(["-ss", &ss_arg]);
         }
+        if let Some(dec) = self.input_decoder {
+            cmd.args(["-c:v", dec]);
+        }
+        let pix_fmt = if self.has_alpha { "rgba" } else { "yuv420p" };
         cmd.arg("-i")
             .arg(&self.path)
             .args([
@@ -217,7 +240,7 @@ impl FfmpegCliDecoder {
                 "-f",
                 "rawvideo",
                 "-pix_fmt",
-                "yuv420p",
+                pix_fmt,
                 "-",
             ])
             .stdin(Stdio::null())
@@ -286,11 +309,17 @@ fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result
     Ok(true)
 }
 
+struct ProbedVideo {
+    meta: VideoMetadata,
+    has_alpha: bool,
+    input_decoder: Option<&'static str>,
+}
+
 fn probe_video_metadata(
     path: &Path,
     ffprobe_bin: &str,
     _ffmpeg_bin: &str,
-) -> Result<VideoMetadata, String> {
+) -> Result<ProbedVideo, String> {
     let output = Command::new(ffprobe_bin)
         .args([
             "-v",
@@ -298,7 +327,7 @@ fn probe_video_metadata(
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height,r_frame_rate,avg_frame_rate,duration,color_space,color_range",
+            "stream=width,height,r_frame_rate,avg_frame_rate,duration,color_space,color_range,codec_name,pix_fmt:stream_tags=alpha_mode",
             "-show_entries",
             "format=duration",
             "-of",
@@ -319,6 +348,9 @@ fn probe_video_metadata(
     let mut r_fps: Option<f64> = None;
     let mut matrix = VideoColorMatrix::Bt601;
     let mut range = VideoColorRange::Limited;
+    let mut codec_name = String::new();
+    let mut pix_fmt = String::new();
+    let mut alpha_mode = false;
 
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else {
@@ -343,16 +375,41 @@ fn probe_video_metadata(
             }
             "color_space" => matrix = VideoColorMatrix::from_metadata_str(v),
             "color_range" => range = VideoColorRange::from_metadata_str(v),
+            "codec_name" => codec_name = v.to_ascii_lowercase(),
+            "pix_fmt" => pix_fmt = v.to_ascii_lowercase(),
+            "TAG:alpha_mode" => alpha_mode = v == "1" || v.eq_ignore_ascii_case("true"),
             _ => {}
         }
     }
 
-    Ok(VideoMetadata {
-        width,
-        height,
-        duration_sec,
-        fps: avg_fps.or(r_fps),
-        color_space: VideoColorSpace { matrix, range },
+    let pix_has_alpha = pix_fmt.starts_with("yuva")
+        || pix_fmt.contains("rgba")
+        || pix_fmt.contains("bgra")
+        || pix_fmt.contains("argb")
+        || pix_fmt.contains("abgr")
+        || pix_fmt.starts_with("gbrap")
+        || pix_fmt.starts_with("ya");
+    let has_alpha = alpha_mode || pix_has_alpha;
+    let input_decoder = if has_alpha {
+        match codec_name.as_str() {
+            "vp9" => Some("libvpx-vp9"),
+            "vp8" => Some("libvpx"),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    Ok(ProbedVideo {
+        meta: VideoMetadata {
+            width,
+            height,
+            duration_sec,
+            fps: avg_fps.or(r_fps),
+            color_space: VideoColorSpace { matrix, range },
+        },
+        has_alpha,
+        input_decoder,
     })
 }
 
