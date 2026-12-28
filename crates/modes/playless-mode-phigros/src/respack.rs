@@ -14,7 +14,6 @@ use serde::Deserialize;
 pub struct PhigrosTextureSlots;
 
 impl PhigrosTextureSlots {
-    pub const LINE: TextureId = TextureId(1);
     pub const TAP: TextureId = TextureId(2);
     pub const TAP_HL: TextureId = TextureId(3);
     pub const DRAG: TextureId = TextureId(4);
@@ -268,7 +267,6 @@ impl PhigrosResourcePack {
     /// is loaded via [`Self::from_path`], [`Self::from_zip_bytes`], or [`Self::from_default_pack_dir`].
     pub fn minimal_fallback() -> Self {
         let mut textures = HashMap::new();
-        textures.insert(PhigrosTextureSlots::LINE, solid_rgba(64, 4, [255, 255, 255, 255]));
         textures.insert(PhigrosTextureSlots::TAP, solid_rgba(64, 10, [10, 195, 255, 255]));
         textures.insert(PhigrosTextureSlots::TAP_HL, solid_rgba(64, 10, [255, 232, 110, 255]));
         textures.insert(PhigrosTextureSlots::DRAG, solid_rgba(64, 10, [245, 215, 70, 255]));
@@ -321,66 +319,10 @@ impl PhigrosResourcePack {
         }
     }
 
-    /// Loads an external default pack directory (matching `assets/respacks/phigros` layout) and
-    /// registers any sibling or shared CJK fallback fonts into `playless-assets`.
+    /// Loads an external default resource pack directory (standard PhiZone `_META.json` or Phira
+    /// `info.yml` layout) and registers any sibling or shared CJK fallback fonts into `playless-assets`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn from_default_pack_dir(dir: &Path) -> Result<Self, ModeError> {
-        let read_tex = |rel: &str| -> Result<TextureData, ModeError> {
-            let p = dir.join(rel);
-            let bytes = std::fs::read(&p)
-                .map_err(|e| ModeError(format!("failed to read `{}`: {e}", p.display())))?;
-            TextureData::from_image_bytes(&bytes).map_err(|e| ModeError(e.0))
-        };
-
-        let mut textures = HashMap::new();
-        for (slot, rel) in [
-            (PhigrosTextureSlots::LINE, "line.png"),
-            (PhigrosTextureSlots::TAP, "notes/Tap.png"),
-            (PhigrosTextureSlots::TAP_HL, "notes/TapHL.png"),
-            (PhigrosTextureSlots::DRAG, "notes/Drag.png"),
-            (PhigrosTextureSlots::DRAG_HL, "notes/DragHL.png"),
-            (PhigrosTextureSlots::FLICK, "notes/Flick.png"),
-            (PhigrosTextureSlots::FLICK_HL, "notes/FlickHL.png"),
-            (PhigrosTextureSlots::HOLD_HEAD, "notes/HoldHead.png"),
-            (PhigrosTextureSlots::HOLD_HEAD_HL, "notes/HoldHeadHL.png"),
-            (PhigrosTextureSlots::HOLD_BODY, "notes/HoldBody.png"),
-            (PhigrosTextureSlots::HOLD_BODY_HL, "notes/HoldBodyHL.png"),
-            (PhigrosTextureSlots::HOLD_TAIL, "notes/HoldTail.png"),
-            (PhigrosTextureSlots::HOLD_TAIL_HL, "notes/HoldTailHL.png"),
-            (PhigrosTextureSlots::HIT_EFFECTS, "HitEffects.png"),
-        ] {
-            textures.insert(slot, read_tex(rel)?);
-        }
-
-        let mut ending_grades = HashMap::new();
-        for name in ["Phi", "V-FC", "V", "S", "A", "B", "C", "F"] {
-            let p = dir.join("ending").join(format!("{name}.png"));
-            if let Ok(bytes) = std::fs::read(&p)
-                && let Ok(tex) = TextureData::from_image_bytes(&bytes)
-            {
-                ending_grades.insert(name.to_lowercase(), tex);
-            }
-        }
-
-        let mut ending_music = Vec::new();
-        for i in 0..5u8 {
-            let filename = format!("LevelOver{i}.ogg");
-            let p = dir.join("ending").join(&filename);
-            if let Ok(bytes) = std::fs::read(&p) {
-                ending_music.push(EndingMusicAsset {
-                    level_type: i,
-                    beats: 64.,
-                    bpm: 140.,
-                    filename,
-                    bytes,
-                });
-            }
-        }
-
-        let read_sound = |rel: &str, freq: f32| -> Vec<u8> {
-            std::fs::read(dir.join(rel)).unwrap_or_else(|_| minimal_click_wav(freq))
-        };
-
         let mut font_dirs = vec![dir.join("fonts")];
         if let Some(shared_fonts) = dir.parent().and_then(|p| p.parent()).map(|p| p.join("fonts")) {
             font_dirs.push(shared_fonts);
@@ -396,6 +338,7 @@ impl PhigrosResourcePack {
             }
         }
 
+        let mut base = Self::minimal_fallback();
         let outfit = font_dirs
             .iter()
             .find_map(|d| std::fs::read(d.join("Outfit.ttf")).ok())
@@ -406,29 +349,13 @@ impl PhigrosResourcePack {
             ttf_faces.push(cjk.clone());
             named_ttf_fonts.push(("NotoSansSC".to_string(), cjk));
         }
+        base.fonts = PhigrosFontAssets {
+            ttf_faces,
+            named_ttf_fonts,
+        };
 
-        Ok(Self {
-            meta: ResourcePackMeta {
-                name: "Default".to_string(),
-                author: "PhiZone/player".to_string(),
-                description: "Default PhiZone Player resource pack".to_string(),
-                thumbnail: None,
-            },
-            textures,
-            hitsounds: PhigrosHitsounds {
-                tap: ("Tap.wav".to_string(), read_sound("hitsounds/Tap.wav", 1200.0)),
-                drag: ("Drag.wav".to_string(), read_sound("hitsounds/Drag.wav", 1800.0)),
-                flick: ("Flick.wav".to_string(), read_sound("hitsounds/Flick.wav", 2400.0)),
-            },
-            hit_effects: HitEffectsConfig::default(),
-            hold_options: HoldSkinOptions::default(),
-            fonts: PhigrosFontAssets {
-                ttf_faces,
-                named_ttf_fonts,
-            },
-            ending_grades,
-            ending_music,
-        })
+        let archive = AssetArchive::from_directory(dir).map_err(asset_err)?;
+        Self::load_archive_onto(base, &archive)
     }
 
     /// Loads the default resource pack from `PLAYLESS_DEFAULT_PACK` (if set) or an external
@@ -439,14 +366,12 @@ impl PhigrosResourcePack {
         {
             if let Ok(env_path) = std::env::var("PLAYLESS_DEFAULT_PACK") {
                 let p = Path::new(&env_path);
-                if p.is_file() {
-                    return Self::from_path(p);
-                }
                 if p.is_dir() {
-                    if p.join("_META.json").is_file() || p.join("info.yml").is_file() {
-                        return Self::from_path(p);
-                    }
                     return Self::from_default_pack_dir(p);
+                }
+                if p.is_file() {
+                    let archive = AssetArchive::from_path(p).map_err(asset_err)?;
+                    return Self::load_archive_onto(Self::minimal_fallback(), &archive);
                 }
             }
             let manifest_assets = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -457,9 +382,8 @@ impl PhigrosResourcePack {
             for candidate in [
                 std::path::PathBuf::from("assets/respacks/phigros"),
                 manifest_assets.join("respacks").join("phigros"),
-                std::path::PathBuf::from("assets/default_pack"),
             ] {
-                if candidate.join("line.png").is_file() {
+                if candidate.join("_META.json").is_file() {
                     return Self::from_default_pack_dir(&candidate);
                 }
             }
@@ -520,11 +444,15 @@ impl PhigrosResourcePack {
     }
 
     pub fn from_archive(archive: &AssetArchive) -> Result<Self, ModeError> {
+        Self::load_archive_onto(Self::default_pack()?, archive)
+    }
+
+    fn load_archive_onto(base: Self, archive: &AssetArchive) -> Result<Self, ModeError> {
         if let Some(Ok(meta_str)) = archive.read_string("_META.json")
             && let Ok(meta) = serde_json::from_str::<PhiZoneMetaRaw>(&meta_str)
             && !meta.name.is_empty()
         {
-            return Self::load_phizone_archive(archive, meta);
+            return Self::load_phizone_archive(base, archive, meta);
         }
 
         for json_path in archive.find_by_ext(".json") {
@@ -533,124 +461,25 @@ impl PhigrosResourcePack {
                 && !meta.name.is_empty()
                 && (!meta.note_skins.is_empty() || !meta.fonts.is_empty())
             {
-                return Self::load_phizone_archive(archive, meta);
+                return Self::load_phizone_archive(base, archive, meta);
             }
         }
 
         if let Some(Ok(yml_str)) = archive.read_string("info.yml") {
-            return Self::load_phira_archive(archive, &yml_str);
+            return Self::load_phira_archive(base, archive, &yml_str);
         }
         for yml_path in archive.find_by_ext(".yml") {
             if let Some(Ok(yml_str)) = archive.read_string(yml_path)
                 && yml_str.contains("holdAtlas")
             {
-                return Self::load_phira_archive(archive, &yml_str);
+                return Self::load_phira_archive(base, archive, &yml_str);
             }
-        }
-
-        if archive.read_bytes("line.png").is_some()
-            && archive.read_bytes("notes/Tap.png").is_some()
-        {
-            return Self::load_default_layout_archive(archive);
         }
 
         Err(ModeError(
-            "resource pack archive does not contain a valid PhiZone `_META.json`, Phira `info.yml`, or default pack layout"
+            "resource pack archive does not contain a valid PhiZone `_META.json` or Phira `info.yml`"
                 .to_string(),
         ))
-    }
-
-    fn load_default_layout_archive(archive: &AssetArchive) -> Result<Self, ModeError> {
-        let read_tex = |rel: &str| -> Result<TextureData, ModeError> {
-            let bytes = archive
-                .read_bytes(rel)
-                .ok_or_else(|| ModeError(format!("missing default pack asset `{rel}`")))?;
-            TextureData::from_image_bytes(bytes).map_err(|e| ModeError(e.0))
-        };
-
-        let mut textures = HashMap::new();
-        for (slot, rel) in [
-            (PhigrosTextureSlots::LINE, "line.png"),
-            (PhigrosTextureSlots::TAP, "notes/Tap.png"),
-            (PhigrosTextureSlots::TAP_HL, "notes/TapHL.png"),
-            (PhigrosTextureSlots::DRAG, "notes/Drag.png"),
-            (PhigrosTextureSlots::DRAG_HL, "notes/DragHL.png"),
-            (PhigrosTextureSlots::FLICK, "notes/Flick.png"),
-            (PhigrosTextureSlots::FLICK_HL, "notes/FlickHL.png"),
-            (PhigrosTextureSlots::HOLD_HEAD, "notes/HoldHead.png"),
-            (PhigrosTextureSlots::HOLD_HEAD_HL, "notes/HoldHeadHL.png"),
-            (PhigrosTextureSlots::HOLD_BODY, "notes/HoldBody.png"),
-            (PhigrosTextureSlots::HOLD_BODY_HL, "notes/HoldBodyHL.png"),
-            (PhigrosTextureSlots::HOLD_TAIL, "notes/HoldTail.png"),
-            (PhigrosTextureSlots::HOLD_TAIL_HL, "notes/HoldTailHL.png"),
-            (PhigrosTextureSlots::HIT_EFFECTS, "HitEffects.png"),
-        ] {
-            textures.insert(slot, read_tex(rel)?);
-        }
-
-        let mut ending_grades = HashMap::new();
-        for name in ["Phi", "V-FC", "V", "S", "A", "B", "C", "F"] {
-            if let Some(bytes) = archive.read_bytes(&format!("ending/{name}.png"))
-                && let Ok(tex) = TextureData::from_image_bytes(bytes)
-            {
-                ending_grades.insert(name.to_lowercase(), tex);
-            }
-        }
-
-        let mut ending_music = Vec::new();
-        for i in 0..5u8 {
-            let filename = format!("LevelOver{i}.ogg");
-            if let Some(bytes) = archive.read_bytes(&format!("ending/{filename}")) {
-                ending_music.push(EndingMusicAsset {
-                    level_type: i,
-                    beats: 64.,
-                    bpm: 140.,
-                    filename,
-                    bytes: bytes.to_vec(),
-                });
-            }
-        }
-
-        let read_sound = |rel: &str, freq: f32| -> Vec<u8> {
-            archive
-                .read_bytes(rel)
-                .map(|b| b.to_vec())
-                .unwrap_or_else(|| minimal_click_wav(freq))
-        };
-
-        let outfit = archive
-            .read_bytes("fonts/Outfit.ttf")
-            .map(|b| b.to_vec())
-            .unwrap_or_else(|| Self::OUTFIT_TTF.to_vec());
-        let mut ttf_faces = vec![outfit.clone()];
-        let mut named_ttf_fonts = vec![("Outfit".to_string(), outfit)];
-        if let Some(cjk) = runtime_cjk_fallback_font() {
-            ttf_faces.push(cjk.clone());
-            named_ttf_fonts.push(("NotoSansSC".to_string(), cjk));
-        }
-
-        Ok(Self {
-            meta: ResourcePackMeta {
-                name: "Default".to_string(),
-                author: "PhiZone/player".to_string(),
-                description: "Default PhiZone Player resource pack".to_string(),
-                thumbnail: None,
-            },
-            textures,
-            hitsounds: PhigrosHitsounds {
-                tap: ("Tap.wav".to_string(), read_sound("hitsounds/Tap.wav", 1200.0)),
-                drag: ("Drag.wav".to_string(), read_sound("hitsounds/Drag.wav", 1800.0)),
-                flick: ("Flick.wav".to_string(), read_sound("hitsounds/Flick.wav", 2400.0)),
-            },
-            hit_effects: HitEffectsConfig::default(),
-            hold_options: HoldSkinOptions::default(),
-            fonts: PhigrosFontAssets {
-                ttf_faces,
-                named_ttf_fonts,
-            },
-            ending_grades,
-            ending_music,
-        })
     }
 
     pub fn skin_metrics(&self) -> PhigrosSkinMetrics {
@@ -682,10 +511,10 @@ impl PhigrosResourcePack {
     }
 
     fn load_phizone_archive(
+        mut pack: Self,
         archive: &AssetArchive,
         meta: PhiZoneMetaRaw,
     ) -> Result<Self, ModeError> {
-        let mut pack = Self::default_pack()?;
         pack.meta.name = meta.name;
         pack.meta.author = meta.author;
         pack.meta.description = meta.description.unwrap_or_default();
@@ -693,6 +522,8 @@ impl PhigrosResourcePack {
             && let Some(bytes) = archive.read_bytes(thumb)
         {
             pack.meta.thumbnail = TextureData::from_image_bytes(bytes).ok();
+        } else {
+            pack.meta.thumbnail = None;
         }
 
         for skin in &meta.note_skins {
@@ -704,12 +535,6 @@ impl PhigrosResourcePack {
                 })?;
                 pack.textures.insert(slot, tex);
             }
-        }
-
-        if let Some(line_bytes) = archive.read_bytes("line.png")
-            && let Ok(tex) = TextureData::from_image_bytes(line_bytes)
-        {
-            pack.textures.insert(PhigrosTextureSlots::LINE, tex);
         }
 
         for hs in &meta.hit_sounds {
@@ -834,14 +659,18 @@ impl PhigrosResourcePack {
         Ok(pack)
     }
 
-    fn load_phira_archive(archive: &AssetArchive, yml_str: &str) -> Result<Self, ModeError> {
+    fn load_phira_archive(
+        mut pack: Self,
+        archive: &AssetArchive,
+        yml_str: &str,
+    ) -> Result<Self, ModeError> {
         let info: PhiraRespackRaw = serde_yml::from_str(yml_str)
             .map_err(|e| ModeError(format!("invalid Phira `info.yml`: {e}")))?;
 
-        let mut pack = Self::default_pack()?;
         pack.meta.name = info.name;
         pack.meta.author = info.author;
         pack.meta.description = info.description;
+        pack.meta.thumbnail = None;
 
         let plain_map = [
             ("click.png", PhigrosTextureSlots::TAP),
@@ -1212,10 +1041,16 @@ mod tests {
     }
 
     #[test]
-    fn default_pack_loads_all_14_textures_hitsounds_and_fonts() {
+    fn default_pack_loads_all_13_textures_metadata_hitsounds_and_fonts() {
         let pack = PhigrosResourcePack::default_pack().expect("default pack");
-        assert_eq!(pack.textures.len(), 14);
-        assert!(pack.textures[&PhigrosTextureSlots::LINE].width > 0);
+        assert_eq!(pack.textures.len(), 13);
+        assert!(pack.textures[&PhigrosTextureSlots::TAP].width > 0);
+        assert_eq!(pack.meta.name, "Default");
+        assert_eq!(pack.meta.author, "星鹿ELEC, Supa7onyz & Naptie");
+        assert_eq!(pack.meta.description, "The default look of PhiZone Player.");
+        assert!(pack.meta.thumbnail.is_some());
+        assert_eq!(pack.ending_grades.len(), 8);
+        assert_eq!(pack.ending_music.len(), 5);
         assert!(!pack.fonts.ttf_faces.is_empty());
         assert_eq!(
             pack.fonts.ttf_faces[0].as_slice(),
@@ -1231,9 +1066,9 @@ mod tests {
     }
 
     #[test]
-    fn minimal_fallback_pack_has_all_14_textures_and_valid_wav_hitsounds() {
+    fn minimal_fallback_pack_has_all_13_textures_and_valid_wav_hitsounds() {
         let pack = PhigrosResourcePack::minimal_fallback();
-        assert_eq!(pack.textures.len(), 14);
+        assert_eq!(pack.textures.len(), 13);
         assert!(pack.hitsounds.tap.1.starts_with(b"RIFF"));
         assert!(pack.hitsounds.drag.1.starts_with(b"RIFF"));
         assert!(pack.hitsounds.flick.1.starts_with(b"RIFF"));
@@ -1241,14 +1076,42 @@ mod tests {
     }
 
     #[test]
-    fn default_layout_zip_archive_loads_via_from_zip_bytes() {
+    fn phizone_meta_zip_archive_loads_via_from_zip_bytes() {
+        let meta = br#"{
+            "name": "Synthetic PhiZone",
+            "author": "Tester",
+            "description": "Standard PhiZone pack",
+            "thumbnail": "Thumbnail.png",
+            "noteSkins": [
+                { "name": "Tap", "file": "notes/Tap.png" },
+                { "name": "TapHL", "file": "notes/TapHL.png" },
+                { "name": "Drag", "file": "notes/Drag.png" },
+                { "name": "DragHL", "file": "notes/DragHL.png" },
+                { "name": "Flick", "file": "notes/Flick.png" },
+                { "name": "FlickHL", "file": "notes/FlickHL.png" },
+                { "name": "HoldHead", "file": "notes/HoldHead.png" },
+                { "name": "HoldHeadHL", "file": "notes/HoldHeadHL.png" },
+                { "name": "HoldBody", "file": "notes/HoldBody.png" },
+                { "name": "HoldBodyHL", "file": "notes/HoldBodyHL.png" },
+                { "name": "HoldTail", "file": "notes/HoldTail.png" },
+                { "name": "HoldTailHL", "file": "notes/HoldTailHL.png" }
+            ],
+            "hitEffects": {
+                "spriteSheet": "HitEffects.png",
+                "frameWidth": 4,
+                "frameHeight": 4,
+                "frameRate": 60
+            }
+        }"#;
         let mut zip_buf = Cursor::new(Vec::new());
         {
             let mut writer = zip::ZipWriter::new(&mut zip_buf);
             let opts = SimpleFileOptions::default();
+            writer.start_file("_META.json", opts).unwrap();
+            writer.write_all(meta).unwrap();
             let png = encode_solid_png(8, 8, [255, 255, 255, 255]);
             for rel in [
-                "line.png",
+                "Thumbnail.png",
                 "notes/Tap.png",
                 "notes/TapHL.png",
                 "notes/Drag.png",
@@ -1269,8 +1132,11 @@ mod tests {
             writer.finish().unwrap();
         }
         let pack = PhigrosResourcePack::from_zip_bytes(zip_buf.get_ref())
-            .expect("default layout zip must load");
-        assert_eq!(pack.textures.len(), 14);
+            .expect("PhiZone _META.json zip must load");
+        assert_eq!(pack.textures.len(), 13);
+        assert_eq!(pack.meta.name, "Synthetic PhiZone");
+        assert_eq!(pack.meta.author, "Tester");
+        assert!(pack.meta.thumbnail.is_some());
         assert!(pack.hitsounds.tap.1.starts_with(b"RIFF"));
     }
 

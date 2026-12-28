@@ -1,0 +1,150 @@
+{
+  "name": "Default",
+  "author": "星鹿ELEC, Supa7onyz & Naptie",
+  "description": "The default look of PhiZone Player.",
+  "thumbnail": "Thumbnail.png",
+  "noteSkins": [
+    {
+      "name": "Tap",
+      "file": "notes/Tap.png"
+    },
+    {
+      "name": "TapHL",
+      "file": "notes/TapHL.png"
+    },
+    {
+      "name": "HoldHead",
+      "file": "notes/HoldHead.png"
+    },
+    {
+      "name": "HoldBody",
+      "file": "notes/HoldBody.png"
+    },
+    {
+      "name": "HoldTail",
+      "file": "notes/HoldTail.png"
+    },
+    {
+      "name": "HoldHeadHL",
+      "file": "notes/HoldHeadHL.png"
+    },
+    {
+      "name": "HoldBodyHL",
+      "file": "notes/HoldBodyHL.png"
+    },
+    {
+      "name": "HoldTailHL",
+      "file": "notes/HoldTailHL.png"
+    },
+    {
+      "name": "Flick",
+      "file": "notes/Flick.png"
+    },
+    {
+      "name": "FlickHL",
+      "file": "notes/FlickHL.png"
+    },
+    {
+      "name": "Drag",
+      "file": "notes/Drag.png"
+    },
+    {
+      "name": "DragHL",
+      "file": "notes/DragHL.png"
+    }
+  ],
+  "hitSounds": [
+    {
+      "name": "Tap",
+      "file": "hitsounds/Tap.wav"
+    },
+    {
+      "name": "Flick",
+      "file": "hitsounds/Flick.wav"
+    },
+    {
+      "name": "Drag",
+      "file": "hitsounds/Drag.wav"
+    }
+  ],
+  "hitEffects": {
+    "spriteSheet": "HitEffects.png",
+    "frameWidth": 375,
+    "frameHeight": 378,
+    "frameRate": 128,
+    "particle": {
+      "count": 5,
+      "style": "circle"
+    }
+  },
+  "ending": {
+    "grades": [
+      {
+        "name": "A",
+        "file": "ending/A.png"
+      },
+      {
+        "name": "B",
+        "file": "ending/B.png"
+      },
+      {
+        "name": "C",
+        "file": "ending/C.png"
+      },
+      {
+        "name": "F",
+        "file": "ending/F.png"
+      },
+      {
+        "name": "Phi",
+        "file": "ending/Phi.png"
+      },
+      {
+        "name": "S",
+        "file": "ending/S.png"
+      },
+      {
+        "name": "V-FC",
+        "file": "ending/V-FC.png"
+      },
+      {
+        "name": "V",
+        "file": "ending/V.png"
+      }
+    ],
+    "music": [
+      {
+        "levelType": 0,
+        "beats": 64,
+        "bpm": 140,
+        "file": "ending/LevelOver0.ogg"
+      },
+      {
+        "levelType": 1,
+        "beats": 64,
+        "bpm": 140,
+        "file": "ending/LevelOver1.ogg"
+      },
+      {
+        "levelType": 2,
+        "beats": 64,
+        "bpm": 140,
+        "file": "ending/LevelOver2.ogg"
+      },
+      {
+        "levelType": 3,
+        "beats": 64,
+        "bpm": 140,
+        "file": "ending/LevelOver3.ogg"
+      },
+      {
+        "levelType": 4,
+        "beats": 64,
+        "bpm": 140,
+        "file": "ending/LevelOver4.ogg"
+      }
+    ]
+  },
+  "fonts": [],
+  "options": {}
+}
