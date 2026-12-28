@@ -282,9 +282,7 @@ impl PhigrosMode {
         self.outro_flushed = false;
     }
 
-    /// Replaces the compiled chart in place while preserving uploaded GPU [`AssetBindings`]
-    /// and custom hitsound slot mappings, then resyncs judgement state to the current timestamp.
-    pub fn update_compiled(&mut self, compiled: CompiledProject) {
+    fn rebuild_judge_for_compiled(&mut self) {
         let profile = if self.config.challenge_mode {
             JudgementProfile::challenge()
         } else {
@@ -292,7 +290,7 @@ impl PhigrosMode {
         };
         let saved_hitsounds = std::mem::take(&mut self.judge.custom_hitsound_slots);
         let mut judge = JudgeEngine::new(
-            &compiled,
+            &self.compiled,
             self.config.autoplay,
             profile,
             self.config.dpi,
@@ -306,7 +304,7 @@ impl PhigrosMode {
             for n in &judge.playable_notes {
                 last_ns = last_ns.max(n.info.until_ns.unwrap_or(n.info.at_ns));
             }
-            for cn in &compiled.nodes {
+            for cn in &self.compiled.nodes {
                 if let Some(s) = cn.start_ns {
                     last_ns = last_ns.max(s);
                 }
@@ -314,14 +312,13 @@ impl PhigrosMode {
                     last_ns = last_ns.max(e);
                 }
             }
-            for ev in &compiled.static_events {
+            for ev in &self.compiled.static_events {
                 last_ns = last_ns.max(ev.time_ns);
             }
             self.duration_sec = (last_ns as f64 * 1e-9 + 1.0).max(4.0);
             self.config.render.duration_sec = self.duration_sec;
         }
 
-        self.compiled = compiled;
         self.judge = judge;
         self.outro_flushed = self.now_ns >= (self.duration_sec * 1e9).round() as i64;
         self.judge.suppress_sound_and_fx_until_ns = Some(self.now_ns);
@@ -341,12 +338,105 @@ impl PhigrosMode {
         self.judge.suppress_sound_and_fx_until_ns = None;
     }
 
+    /// Replaces the compiled chart in place while preserving uploaded GPU [`AssetBindings`]
+    /// and custom hitsound slot mappings, then resyncs judgement state to the current timestamp.
+    pub fn update_compiled(&mut self, compiled: CompiledProject) {
+        self.compiled = compiled;
+        self.rebuild_judge_for_compiled();
+    }
+
     /// Applies a structured [`PzcPatch`] atomically while preserving uploaded GPU [`AssetBindings`].
+    /// On the O(K) in-place fast path, avoids cloning the compiled project or rebuilding unchanged
+    /// judgement tables.
     pub fn apply_patch(&mut self, patch: &PzcPatch) -> Result<PatchReport, Diagnostic> {
-        let mut next = self.compiled.clone();
-        let report = next.apply_patch(patch, &PhigrosPzcSchema)?;
-        self.update_compiled(next);
+        // `CompiledProject::apply_patch` is already atomic on error (leaves `self.compiled` intact).
+        let report = self.compiled.apply_patch(patch, &PhigrosPzcSchema)?;
+        if report.full_rebuild {
+            self.rebuild_judge_for_compiled();
+        } else {
+            let timing_changed = self
+                .judge
+                .sync_fast_patched_notes(&self.compiled, &report.touched_nodes);
+            if timing_changed {
+                let target_ns = self.now_ns;
+                self.judge.reset(&self.compiled, i64::MIN / 4);
+                self.judge.suppress_sound_and_fx_until_ns = Some(target_ns - 600_000_000);
+                if self.config.autoplay {
+                    let saved_emit = self.judge.emit_autoplay_hitsounds;
+                    self.judge.emit_autoplay_hitsounds = false;
+                    let mut dummy = Vec::new();
+                    let _ = self.judge.step(
+                        &self.compiled,
+                        target_ns,
+                        target_ns,
+                        1.0,
+                        [1920.0, 1080.0],
+                        &[],
+                        &[],
+                        &mut dummy,
+                    );
+                    self.judge.emit_autoplay_hitsounds = saved_emit;
+                }
+                self.judge.suppress_sound_and_fx_until_ns = None;
+            }
+        }
         Ok(report)
+    }
+
+    /// Evaluates offline playback/scrubbing state at `ctx` incrementally when advancing forward,
+    /// avoiding O(N) judge resets and redundant hit-effect scene re-evaluations on every frame.
+    pub fn evaluate_offline_at(&mut self, ctx: &EvalContext, force_resync: bool) {
+        let target_ns = ctx.music_time.as_nanos();
+        self.now_ns = target_ns;
+        if !self.config.autoplay {
+            return;
+        }
+        let output_px = [
+            ctx.viewport.physical_px[0].max(1) as f64,
+            ctx.viewport.physical_px[1].max(1) as f64,
+        ];
+        let prev_ns = self.judge.last_music_ns;
+        let can_step_forward = !force_resync
+            && prev_ns > i64::MIN / 8
+            && target_ns >= prev_ns
+            && target_ns - prev_ns <= 1_000_000_000;
+
+        let saved_emit = self.judge.emit_autoplay_hitsounds;
+        self.judge.emit_autoplay_hitsounds = false;
+        let mut dummy = Vec::new();
+        if can_step_forward {
+            if target_ns > prev_ns {
+                let _ = self.judge.step(
+                    &self.compiled,
+                    target_ns,
+                    target_ns,
+                    1.0,
+                    output_px,
+                    &[],
+                    &[],
+                    &mut dummy,
+                );
+            }
+        } else {
+            self.judge.reset(&self.compiled, i64::MIN / 4);
+            self.judge.suppress_sound_and_fx_until_ns = Some(target_ns - 600_000_000);
+            let _ = self.judge.step(
+                &self.compiled,
+                target_ns,
+                target_ns,
+                1.0,
+                output_px,
+                &[],
+                &[],
+                &mut dummy,
+            );
+            self.judge.suppress_sound_and_fx_until_ns = None;
+        }
+        self.judge.emit_autoplay_hitsounds = saved_emit;
+        self.judge.display_score.snap(self.judge.chart_score as f64);
+        self.judge
+            .display_std_dev_ms
+            .snap(self.judge.timing_stats.std_dev_ms());
     }
 
     /// Evaluates a serializable read-only [`SceneSnapshot`] at `ctx`.

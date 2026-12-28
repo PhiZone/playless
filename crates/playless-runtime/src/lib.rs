@@ -1112,6 +1112,13 @@ impl<M: GameMode, C: ClockProvider> Session<M, C> {
         self.build_frame_at(time, viewport)
     }
 
+    /// Updates cached offline render/judge timestamps without triggering an extra frame build.
+    pub fn set_offline_time(&mut self, time: MusicTime) {
+        self.last_render_time = time;
+        self.last_judge_time =
+            MusicTime(time.0 - self.calibration.render_lead_at_rate(self.rate).0);
+    }
+
     fn send_audio(&mut self, cmd: AudioCommand) {
         if let Some(tx) = &mut self.audio_tx {
             let _ = tx.push(cmd);

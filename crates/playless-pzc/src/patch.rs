@@ -5,16 +5,21 @@
 //! updates existing nodes without changing scene topology, tags, masks, effects, hit regions, or
 //! animator/hook bindings, only the affected [`CompiledNode`] entries are recompiled in place.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ast::{
-    Diagnostic, DiagnosticStage, NodeKindSpec, NodeSpec, PzcProject, is_valid_id, parse_animator,
-    parse_event, parse_meta, parse_node, parse_project_value_with_schema, parse_rules,
-    parse_scroll, parse_shape, parse_single_asset, parse_stage, parse_timing, parse_variable,
+    AssetKind, Diagnostic, DiagnosticStage, NodeKindSpec, NodeSpec, PRatios, PzcProject, Source,
+    StageAspectSpec, is_valid_id, parse_animator, parse_event, parse_meta, parse_node,
+    parse_project_value_with_schema, parse_rules, parse_scroll, parse_shape, parse_single_asset,
+    parse_stage, parse_timing, parse_variable,
 };
 use crate::channel::{CompiledColor, CompiledNumber, CompiledSource};
-use crate::compiler::{CompiledNoteInfo, CompiledProject, CompiledTransform};
+use crate::compiler::{
+    CompiledNoteInfo, CompiledProject, CompiledRatios, CompiledStageAspect, CompiledTransform,
+};
 use crate::json_strict::JsonValue;
 use crate::mode_schema::{PzcModeSchema, is_valid_capability_id};
 use crate::timing::TimeSpec;
@@ -124,14 +129,13 @@ impl PatchMeta {
 
 fn can_fast_update_node(old: &NodeSpec, new: &NodeSpec, compiled: &CompiledProject) -> bool {
     // Topology, tags, masks, effects, or kind-tag changes require full validation/topological rebuild.
+    // Unchanged masks/effects (the common case when dragging RPE notes or editing transforms) stay fast!
     if old.id != new.id
         || old.parent != new.parent
         || old.tags != new.tags
         || old.kind.tag() != new.kind.tag()
-        || !old.masks.is_empty()
-        || !new.masks.is_empty()
-        || !old.effects.is_empty()
-        || !new.effects.is_empty()
+        || old.masks != new.masks
+        || old.effects != new.effects
     {
         return false;
     }
@@ -139,9 +143,12 @@ fn can_fast_update_node(old: &NodeSpec, new: &NodeSpec, compiled: &CompiledProje
     if !compiled.animators.is_empty() || !compiled.hooks.is_empty() {
         return false;
     }
-    // Fast path covers Group and Note nodes with straightforward property/timing updates (no custom hit regions/expressions).
+    // Only allow fast path if no new expression string was introduced in any field
+    // (preserving existing already-validated expressions such as RPE `vars.rpe_x_scale`!).
+    if !node_exprs_subset_of(new, old) {
+        return false;
+    }
     match (&old.kind, &new.kind) {
-        (NodeKindSpec::Group, NodeKindSpec::Group) => true,
         (
             NodeKindSpec::Note {
                 playable: old_p,
@@ -157,7 +164,7 @@ fn can_fast_update_node(old: &NodeSpec, new: &NodeSpec, compiled: &CompiledProje
                 ..
             },
         ) => {
-            if old_p != new_p || old_h.is_some() || new_h.is_some() {
+            if old_p != new_p || old_h != new_h {
                 return false;
             }
             if old_fb.sound != new_fb.sound
@@ -175,7 +182,61 @@ fn can_fast_update_node(old: &NodeSpec, new: &NodeSpec, compiled: &CompiledProje
             }
             true
         }
+        // Any non-Note node whose kind payload is unchanged (transform / opacity / zIndex / tint / lifespan edits).
+        (a, b) if a == b => true,
         _ => false,
+    }
+}
+
+/// Inspects `patch` without cloning `project` to collect candidate in-place node updates.
+/// Returns `Ok(Some(updates))` when every sub-patch is an in-place-eligible `UpsertNode`,
+/// `Ok(None)` when a full rebuild is required, or `Err(diag)` on parse/schema error.
+fn try_collect_fast_updates(
+    patch: &PzcPatch,
+    schema: &dyn PzcModeSchema,
+    compiled: &CompiledProject,
+    out: &mut Vec<(usize, NodeSpec)>,
+    touched: &mut Vec<String>,
+) -> Result<bool, Diagnostic> {
+    match patch {
+        PzcPatch::UpsertNode { node } => {
+            let strict = to_strict(node, "/nodes")?;
+            let parsed = parse_node(&strict, "/nodes", schema)?;
+            if !touched.iter().any(|existing| existing == &parsed.id) {
+                touched.push(parsed.id.clone());
+            }
+            let Some(&idx) = compiled.node_index.get(&parsed.id) else {
+                return Ok(false);
+            };
+            // Compare against the latest staged spec for this node (handles multiple patches to the same node in one batch).
+            let prev_spec = out
+                .iter()
+                .rev()
+                .find(|(i, _)| *i == idx)
+                .map(|(_, s)| s)
+                .unwrap_or(&compiled.project.nodes[idx]);
+            if !can_fast_update_node(prev_spec, &parsed, compiled) {
+                return Ok(false);
+            }
+            if let Some(existing) = out.iter_mut().find(|(i, _)| *i == idx) {
+                existing.1 = parsed;
+            } else {
+                out.push((idx, parsed));
+            }
+            Ok(true)
+        }
+        PzcPatch::Batch { patches } => {
+            if patches.is_empty() {
+                return Ok(false);
+            }
+            for sub in patches {
+                if !try_collect_fast_updates(sub, schema, compiled, out, touched)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
     }
 }
 
@@ -361,17 +422,51 @@ impl CompiledProject {
         patch: &PzcPatch,
         schema: &dyn PzcModeSchema,
     ) -> Result<PatchReport, Diagnostic> {
-        let mut staged = self.project.clone();
-        let mut meta = PatchMeta::default();
-        apply_ast_patch(&mut staged, patch, schema, self, &mut meta)?;
+        // Zero-clone O(1) fast path for pure metadata updates (`SetMeta`).
+        if let PzcPatch::SetMeta { meta: meta_val } = patch {
+            let strict = to_strict(meta_val, "/meta")?;
+            let parsed = parse_meta(&strict, "/meta")?;
+            if let Some(ref cover_id) = parsed.cover {
+                match self.project.assets.get(cover_id) {
+                    Some(asset) if asset.kind == AssetKind::Image => {}
+                    Some(_) => {
+                        return Err(Diagnostic::error(
+                            DiagnosticStage::Semantic,
+                            "/meta/cover",
+                            format!("cover asset `{cover_id}` must have kind `image`"),
+                        )
+                        .with_id(cover_id));
+                    }
+                    None => {
+                        return Err(Diagnostic::error(
+                            DiagnosticStage::Semantic,
+                            "/meta/cover",
+                            format!("unknown cover asset `{cover_id}`"),
+                        )
+                        .with_id(cover_id));
+                    }
+                }
+            }
+            self.project.meta = parsed;
+            return Ok(PatchReport {
+                full_rebuild: false,
+                touched_nodes: Vec::new(),
+                assets_changed: false,
+                timing_changed: false,
+                diagnostics: self.diagnostics.clone(),
+            });
+        }
 
-        // Fast path: recompile only touched nodes in place when no topology or global dependencies changed.
-        if !meta.force_full_rebuild && !meta.fast_node_updates.is_empty() {
-            if let Ok(()) = self.try_fast_recompile_nodes(&meta.fast_node_updates) {
-                self.project = staged;
+        // Zero-clone O(1) fast path for constant/track `SetStage` updates (no new expressions).
+        if let PzcPatch::SetStage { stage: stage_val } = patch {
+            let strict = to_strict(stage_val, "/stage")?;
+            let parsed = parse_stage(&strict, "/stage")?;
+            if let Some(compiled_aspect) = try_fast_compile_stage_aspect(&parsed.aspect)? {
+                self.project.stage = parsed;
+                self.stage_aspect = compiled_aspect;
                 return Ok(PatchReport {
                     full_rebuild: false,
-                    touched_nodes: meta.touched_nodes,
+                    touched_nodes: Vec::new(),
                     assets_changed: false,
                     timing_changed: false,
                     diagnostics: self.diagnostics.clone(),
@@ -379,7 +474,31 @@ impl CompiledProject {
             }
         }
 
-        // Atomic fallback: full semantic compile on staged project.
+        // Zero-clone O(K) fast path: check if every sub-patch is an in-place node update
+        // without cloning the entire project AST.
+        let mut fast_updates = Vec::new();
+        let mut fast_touched = Vec::new();
+        if try_collect_fast_updates(patch, schema, self, &mut fast_updates, &mut fast_touched)?
+            && !fast_updates.is_empty()
+            && self.try_fast_recompile_nodes(&fast_updates).is_ok()
+        {
+            for (idx, spec) in fast_updates {
+                self.project.nodes[idx] = spec;
+            }
+            return Ok(PatchReport {
+                full_rebuild: false,
+                touched_nodes: fast_touched,
+                assets_changed: false,
+                timing_changed: false,
+                diagnostics: self.diagnostics.clone(),
+            });
+        }
+
+        // Atomic fallback: stage a cloned AST and perform full semantic compile.
+        let mut staged = self.project.clone();
+        let mut meta = PatchMeta::default();
+        apply_ast_patch(&mut staged, patch, schema, self, &mut meta)?;
+
         let rebuilt = Self::compile_with_schema(staged, schema)?;
         let diagnostics = rebuilt.diagnostics.clone();
         *self = rebuilt;
@@ -422,11 +541,6 @@ impl CompiledProject {
                 .map(CompiledColor::compile)
                 .transpose()
                 .map_err(|_| ())?;
-
-            // Abort fast path if any expression was introduced (defer to full semantic dependency/cycle check).
-            if has_any_expr_in_node_spec(spec) {
-                return Err(());
-            }
 
             let start_ns = match spec.start {
                 Some(t) => Some(self.timeline.resolve_time_spec(t, &ptr).map_err(|_| ())?),
@@ -536,82 +650,316 @@ impl CompiledProject {
     }
 }
 
-fn has_expr_num(p: &crate::ast::PNumber) -> bool {
+fn try_fast_compile_stage_aspect(
+    aspect: &StageAspectSpec,
+) -> Result<Option<CompiledStageAspect>, Diagnostic> {
+    match aspect {
+        StageAspectSpec::DefaultRange => Ok(Some(CompiledStageAspect::DefaultRange)),
+        StageAspectSpec::Continuous { min, max } => {
+            if matches!(min, Source::Expr(_)) || matches!(max, Source::Expr(_)) {
+                return Ok(None);
+            }
+            let c_min = CompiledSource::compile(min).map_err(|e| {
+                Diagnostic::error(DiagnosticStage::Semantic, "/stage/minAspect", e)
+            })?;
+            let c_max = CompiledSource::compile(max).map_err(|e| {
+                Diagnostic::error(DiagnosticStage::Semantic, "/stage/maxAspect", e)
+            })?;
+            Ok(Some(CompiledStageAspect::Continuous {
+                min: c_min,
+                max: c_max,
+            }))
+        }
+        StageAspectSpec::StrictList(ratios) => match ratios {
+            PRatios::Expr(_) => Ok(None),
+            PRatios::Track(t) => Ok(Some(CompiledStageAspect::StrictList(
+                CompiledRatios::Track(t.clone()),
+            ))),
+            PRatios::List(items) => {
+                if items.iter().any(|s| matches!(s, Source::Expr(_))) {
+                    return Ok(None);
+                }
+                let mut compiled = Vec::with_capacity(items.len());
+                for (i, item) in items.iter().enumerate() {
+                    compiled.push(CompiledSource::compile(item).map_err(|e| {
+                        Diagnostic::error(
+                            DiagnosticStage::Semantic,
+                            format!("/stage/aspects/{i}"),
+                            e,
+                        )
+                    })?);
+                }
+                Ok(Some(CompiledStageAspect::StrictList(CompiledRatios::List(
+                    compiled,
+                ))))
+            }
+        },
+    }
+}
+
+fn collect_expr_num<'a>(p: &'a crate::ast::PNumber, out: &mut HashSet<&'a str>) {
     match p {
-        crate::ast::PNumber::Source(s) => matches!(s, crate::ast::Source::Expr(_)),
+        crate::ast::PNumber::Source(crate::ast::Source::Expr(s)) => {
+            out.insert(s.as_str());
+        }
+        crate::ast::PNumber::Source(_) => {}
         crate::ast::PNumber::Layered { base, layers } => {
-            matches!(base, crate::ast::Source::Expr(_))
-                || layers.iter().any(|l| {
-                    matches!(l.value, crate::ast::Source::Expr(_))
-                        || matches!(l.weight, Some(crate::ast::Source::Expr(_)))
-                })
+            if let crate::ast::Source::Expr(s) = base {
+                out.insert(s.as_str());
+            }
+            for l in layers {
+                if let crate::ast::Source::Expr(s) = &l.value {
+                    out.insert(s.as_str());
+                }
+                if let Some(crate::ast::Source::Expr(s)) = &l.weight {
+                    out.insert(s.as_str());
+                }
+            }
         }
     }
 }
 
-fn has_expr_vec2_source(s: &crate::ast::Vec2Source) -> bool {
+fn collect_expr_vec2_source<'a>(s: &'a crate::ast::Vec2Source, out: &mut HashSet<&'a str>) {
     match s {
-        crate::ast::Vec2Source::Expr(_) => true,
-        crate::ast::Vec2Source::Split { x, y } => has_expr_num(x) || has_expr_num(y),
-        _ => false,
+        crate::ast::Vec2Source::Expr(e) => {
+            out.insert(e.as_str());
+        }
+        crate::ast::Vec2Source::Split { x, y } => {
+            collect_expr_num(x, out);
+            collect_expr_num(y, out);
+        }
+        _ => {}
     }
 }
 
-fn has_expr_vec2(p: &crate::ast::PVec2) -> bool {
+fn collect_expr_vec2<'a>(p: &'a crate::ast::PVec2, out: &mut HashSet<&'a str>) {
     match p {
-        crate::ast::PVec2::Source(s) => has_expr_vec2_source(s),
+        crate::ast::PVec2::Source(s) => collect_expr_vec2_source(s, out),
         crate::ast::PVec2::Layered { base, layers } => {
-            has_expr_vec2_source(base)
-                || layers.iter().any(|l| {
-                    matches!(l.weight, Some(crate::ast::Source::Expr(_)))
-                        || match &l.value {
-                            crate::ast::Vec2LayerValue::Vec2(v) => has_expr_vec2_source(v),
-                            crate::ast::Vec2LayerValue::Axis(_, s) => {
-                                matches!(s, crate::ast::Source::Expr(_))
-                            }
-                        }
-                })
+            collect_expr_vec2_source(base, out);
+            for l in layers {
+                if let Some(crate::ast::Source::Expr(s)) = &l.weight {
+                    out.insert(s.as_str());
+                }
+                match &l.value {
+                    crate::ast::Vec2LayerValue::Vec2(v) => collect_expr_vec2_source(v, out),
+                    crate::ast::Vec2LayerValue::Axis(_, crate::ast::Source::Expr(s)) => {
+                        out.insert(s.as_str());
+                    }
+                    crate::ast::Vec2LayerValue::Axis(_, _) => {}
+                }
+            }
         }
     }
 }
 
-fn has_expr_color(p: &crate::ast::PColor) -> bool {
+fn collect_expr_color<'a>(p: &'a crate::ast::PColor, out: &mut HashSet<&'a str>) {
     match p {
-        crate::ast::PColor::Source(s) => matches!(s, crate::ast::Source::Expr(_)),
+        crate::ast::PColor::Source(crate::ast::Source::Expr(s)) => {
+            out.insert(s.as_str());
+        }
+        crate::ast::PColor::Source(_) => {}
         crate::ast::PColor::Layered { base, layers } => {
-            matches!(base, crate::ast::Source::Expr(_))
-                || layers.iter().any(|l| {
-                    matches!(l.value, crate::ast::Source::Expr(_))
-                        || matches!(l.weight, Some(crate::ast::Source::Expr(_)))
-                })
+            if let crate::ast::Source::Expr(s) = base {
+                out.insert(s.as_str());
+            }
+            for l in layers {
+                if let crate::ast::Source::Expr(s) = &l.value {
+                    out.insert(s.as_str());
+                }
+                if let Some(crate::ast::Source::Expr(s)) = &l.weight {
+                    out.insert(s.as_str());
+                }
+            }
         }
     }
 }
 
-fn has_any_expr_in_node_spec(spec: &NodeSpec) -> bool {
-    let t = &spec.transform;
-    if t.position.as_ref().is_some_and(has_expr_vec2)
-        || t.rotation.as_ref().is_some_and(has_expr_num)
-        || t.scale.as_ref().is_some_and(has_expr_vec2)
-        || t.anchor.as_ref().is_some_and(has_expr_vec2)
-        || t.skew_x.as_ref().is_some_and(has_expr_num)
-    {
+fn expr_opt_num_subset(
+    new: Option<&crate::ast::PNumber>,
+    old: Option<&crate::ast::PNumber>,
+) -> bool {
+    let Some(n) = new else { return true };
+    let mut new_set = HashSet::new();
+    collect_expr_num(n, &mut new_set);
+    if new_set.is_empty() {
         return true;
     }
-    if spec.z_index.as_ref().is_some_and(has_expr_num)
-        || matches!(spec.visible, Some(crate::ast::Source::Expr(_)))
-        || spec.opacity.as_ref().is_some_and(has_expr_num)
-        || spec.tint.as_ref().is_some_and(has_expr_color)
-    {
+    let mut old_set = HashSet::new();
+    if let Some(o) = old {
+        collect_expr_num(o, &mut old_set);
+    }
+    new_set.is_subset(&old_set)
+}
+
+fn expr_opt_vec2_subset(
+    new: Option<&crate::ast::PVec2>,
+    old: Option<&crate::ast::PVec2>,
+) -> bool {
+    let Some(n) = new else { return true };
+    let mut new_set = HashSet::new();
+    collect_expr_vec2(n, &mut new_set);
+    if new_set.is_empty() {
         return true;
     }
-    if let NodeKindSpec::Note {
-        multiplier, offset, ..
-    } = &spec.kind
-        && (multiplier.as_ref().is_some_and(has_expr_num)
-            || offset.as_ref().is_some_and(has_expr_num))
-    {
+    let mut old_set = HashSet::new();
+    if let Some(o) = old {
+        collect_expr_vec2(o, &mut old_set);
+    }
+    new_set.is_subset(&old_set)
+}
+
+fn expr_opt_color_subset(
+    new: Option<&crate::ast::PColor>,
+    old: Option<&crate::ast::PColor>,
+) -> bool {
+    let Some(n) = new else { return true };
+    let mut new_set = HashSet::new();
+    collect_expr_color(n, &mut new_set);
+    if new_set.is_empty() {
         return true;
     }
-    false
+    let mut old_set = HashSet::new();
+    if let Some(o) = old {
+        collect_expr_color(o, &mut old_set);
+    }
+    new_set.is_subset(&old_set)
+}
+
+fn node_exprs_subset_of(new: &NodeSpec, old: &NodeSpec) -> bool {
+    let nt = &new.transform;
+    let ot = &old.transform;
+    if !expr_opt_vec2_subset(nt.position.as_ref(), ot.position.as_ref())
+        || !expr_opt_num_subset(nt.rotation.as_ref(), ot.rotation.as_ref())
+        || !expr_opt_vec2_subset(nt.scale.as_ref(), ot.scale.as_ref())
+        || !expr_opt_vec2_subset(nt.anchor.as_ref(), ot.anchor.as_ref())
+        || !expr_opt_num_subset(nt.skew_x.as_ref(), ot.skew_x.as_ref())
+        || !expr_opt_num_subset(new.z_index.as_ref(), old.z_index.as_ref())
+        || !expr_opt_num_subset(new.opacity.as_ref(), old.opacity.as_ref())
+        || !expr_opt_color_subset(new.tint.as_ref(), old.tint.as_ref())
+    {
+        return false;
+    }
+    if let Some(crate::ast::Source::Expr(ns)) = &new.visible {
+        match &old.visible {
+            Some(crate::ast::Source::Expr(os)) if os == ns => {}
+            _ => return false,
+        }
+    }
+    if let (
+        NodeKindSpec::Note {
+            multiplier: nm,
+            offset: no,
+            ..
+        },
+        NodeKindSpec::Note {
+            multiplier: om,
+            offset: oo,
+            ..
+        },
+    ) = (&new.kind, &old.kind)
+        && (!expr_opt_num_subset(nm.as_ref(), om.as_ref())
+            || !expr_opt_num_subset(no.as_ref(), oo.as_ref()))
+    {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+mod fast_patch_expr_tests {
+    use serde_json::json;
+
+    use crate::ast::parse_project_str;
+    use crate::compiler::CompiledProject;
+    use crate::mode_schema::PermissiveModeSchema;
+    use crate::patch::PzcPatch;
+
+    #[test]
+    fn rpe_style_expr_and_unchanged_mask_take_fast_path() {
+        let src = r#"{
+            "format": "pzc/1",
+            "mode": "generic/1",
+            "music": "bgm",
+            "assets": { "bgm": { "kind": "audio", "path": "bgm.ogg" } },
+            "timing": { "tempo": 120 },
+            "vars": { "rpe_x_scale": { "type": "number", "value": 1.0 } },
+            "shapes": {
+                "rpe_plane": { "kind": "plane" },
+                "rpe_cover": { "kind": "halfPlane", "normal": [0, 1], "offset": 0 }
+            },
+            "nodes": [
+                { "id": "line_0", "kind": "group" },
+                {
+                    "id": "n0",
+                    "kind": "note",
+                    "parent": "line_0",
+                    "type": "tap",
+                    "at": { "beat": 4 },
+                    "transform": {
+                        "position": { "x": { "expr": "112.5 * vars.rpe_x_scale" }, "y": 0 }
+                    },
+                    "masks": [
+                        {
+                            "kind": "clip",
+                            "region": { "expr": "if(distance >= 0, place(shapes.rpe_plane, node.line_0.world), place(shapes.rpe_cover, node.line_0.world))" }
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let project = parse_project_str(src).expect("valid");
+        let mut compiled = CompiledProject::compile(project).expect("compiles");
+
+        // Dragging X wraps existing expr in layered add -> must take O(K) fast path!
+        let moved = json!({
+            "id": "n0",
+            "kind": "note",
+            "parent": "line_0",
+            "type": "tap",
+            "at": { "beat": 5 },
+            "transform": {
+                "position": {
+                    "x": {
+                        "base": { "expr": "112.5 * vars.rpe_x_scale" },
+                        "layers": [{ "id": "edit_1", "op": "add", "value": 40 }]
+                    },
+                    "y": 0
+                }
+            },
+            "masks": [
+                {
+                    "kind": "clip",
+                    "region": { "expr": "if(distance >= 0, place(shapes.rpe_plane, node.line_0.world), place(shapes.rpe_cover, node.line_0.world))" }
+                }
+            ]
+        });
+        let report = compiled
+            .apply_patch(&PzcPatch::UpsertNode { node: moved }, &PermissiveModeSchema)
+            .expect("fast patch ok");
+        assert!(!report.full_rebuild, "expected zero-clone fast path");
+        assert_eq!(report.touched_nodes, vec!["n0"]);
+
+        // Introducing a brand new expression string must safely fall back to full semantic compile.
+        let new_expr = json!({
+            "id": "n0",
+            "kind": "note",
+            "parent": "line_0",
+            "type": "tap",
+            "at": { "beat": 5 },
+            "transform": {
+                "position": { "x": { "expr": "200 * vars.rpe_x_scale" }, "y": 0 }
+            },
+            "masks": [
+                {
+                    "kind": "clip",
+                    "region": { "expr": "if(distance >= 0, place(shapes.rpe_plane, node.line_0.world), place(shapes.rpe_cover, node.line_0.world))" }
+                }
+            ]
+        });
+        let report2 = compiled
+            .apply_patch(&PzcPatch::UpsertNode { node: new_expr }, &PermissiveModeSchema)
+            .expect("fallback compile ok");
+        assert!(report2.full_rebuild, "new expression text should validate via full rebuild");
+    }
 }

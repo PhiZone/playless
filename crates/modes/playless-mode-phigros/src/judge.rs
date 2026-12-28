@@ -588,6 +588,51 @@ impl JudgeEngine {
 
     pub fn reset(&mut self, compiled: &CompiledProject, start_ns: i64) {
         let next_gen = self.generation.wrapping_add(1);
+        if self.node_to_playable.len() == compiled.nodes.len()
+            && self.hook_once_run.len() == compiled.hooks.len()
+        {
+            // In-place O(N) reset reusing pre-sorted `playable_notes`, `node_to_playable`,
+            // and `simultaneous` without reallocating or re-sorting note tables.
+            let initial_base = if self.playable_notes.is_empty() {
+                1_000_000
+            } else {
+                0
+            };
+            self.notes.fill(NativeNoteState::default());
+            self.profile = match self.profile.kind {
+                crate::rules::JudgementProfileKind::Challenge => JudgementProfile::challenge(),
+                crate::rules::JudgementProfileKind::Standard => JudgementProfile::standard(),
+            };
+            self.fingers.clear();
+            self.held_keys.clear();
+            self.gate_locks.clear();
+            self.state = compiled.project.rules.state.clone();
+            self.hook_once_run.fill(false);
+            self.emitted_signals.clear();
+            self.judgement_log.clear();
+            self.active_effects.clear();
+            self.perfect = 0;
+            self.good = 0;
+            self.early_good = 0;
+            self.late_good = 0;
+            self.bad = 0;
+            self.miss = 0;
+            self.combo = 0;
+            self.max_combo = 0;
+            self.base_score = initial_base;
+            self.chart_score = initial_base;
+            self.timing_stats = TimingStats::default();
+            self.display_score = SmoothedValue::new(initial_base as f64, 50.0);
+            self.display_std_dev_ms = SmoothedValue::new(0.0, 50.0);
+            self.last_judge_ns = start_ns;
+            self.last_music_ns = start_ns;
+            self.next_event_seq = 0;
+            self.next_signal_seq = 0;
+            self.generation = next_gen;
+            self.aborted = None;
+            self.emitted_audio_keys.clear();
+            return;
+        }
         let autoplay = self.autoplay;
         let emit_auto = self.emit_autoplay_hitsounds;
         let profile = match self.profile.kind {
@@ -606,6 +651,79 @@ impl JudgeEngine {
         self.supports_raw_snapshots = supports_raw;
         self.last_judge_ns = start_ns;
         self.last_music_ns = start_ns;
+    }
+
+    /// Incrementally synchronizes `JudgeEngine` metadata after an in-place fast patch on
+    /// `touched_nodes`. Returns `true` if any note timing/type changed (requiring judge resync),
+    /// or `false` if only spatial/visual attributes changed (e.g. X position, rotation, opacity).
+    pub fn sync_fast_patched_notes(
+        &mut self,
+        compiled: &CompiledProject,
+        touched_nodes: &[String],
+    ) -> bool {
+        let mut timing_changed = false;
+        let mut any_note_at_changed = false;
+
+        for id in touched_nodes {
+            let Some(&node_idx) = compiled.node_index.get(id) else {
+                continue;
+            };
+            let Some(new_info) = compiled.nodes[node_idx].note.as_ref() else {
+                continue;
+            };
+            if let Some(pidx) = self.node_to_playable.get(node_idx).copied().flatten() {
+                let entry = &mut self.playable_notes[pidx];
+                let new_type = NoteType::parse(&new_info.note_type).unwrap_or(NoteType::Tap);
+                if entry.info.at_ns != new_info.at_ns {
+                    any_note_at_changed = true;
+                    timing_changed = true;
+                }
+                if entry.info.until_ns != new_info.until_ns || entry.note_type != new_type {
+                    timing_changed = true;
+                }
+                entry.note_type = new_type;
+                entry.info = new_info.clone();
+            } else {
+                // Non-playable (fake) note timing change can affect simultaneous chord highlights.
+                any_note_at_changed = true;
+            }
+        }
+
+        if any_note_at_changed {
+            self.playable_notes.sort_by(|a, b| {
+                a.info
+                    .at_ns
+                    .cmp(&b.info.at_ns)
+                    .then_with(|| a.info.at_beat_f64.total_cmp(&b.info.at_beat_f64))
+                    .then_with(|| a.info.id.cmp(&b.info.id))
+            });
+            self.node_to_playable.fill(None);
+            for (i, entry) in self.playable_notes.iter_mut().enumerate() {
+                entry.playable_idx = i;
+                self.node_to_playable[entry.node_idx] = Some(i);
+            }
+
+            let mut all_notes: Vec<(usize, i64)> = compiled
+                .nodes
+                .iter()
+                .filter_map(|cn| cn.note.as_ref().map(|info| (cn.idx, info.at_ns)))
+                .collect();
+            all_notes.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            self.simultaneous.fill(false);
+            for pair in all_notes.windows(2) {
+                if pair[0].1 == pair[1].1 {
+                    self.simultaneous[pair[0].0] = true;
+                    self.simultaneous[pair[1].0] = true;
+                }
+            }
+            for (ord, &(node_idx, _)) in all_notes.iter().enumerate() {
+                if let Some(pidx) = self.node_to_playable[node_idx] {
+                    self.playable_notes[pidx].note_ordinal = ord as u32;
+                }
+            }
+        }
+
+        timing_changed
     }
 
     /// Processes a complete OS raw contact snapshot (releases `onAbsent` gate locks for absent pointers).
