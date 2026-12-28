@@ -871,25 +871,17 @@ impl CompiledProject {
                     {
                         Some("clip masks apply only to mesh and quad geometry")
                     }
-                    MaskSpec::Clip { region, .. } => match region {
-                        Source::Const(lit)
-                            if project.shapes.get(&lit.shape).is_some_and(|s| {
-                                matches!(
-                                    s.kind,
-                                    ShapeKindSpec::Empty
-                                        | ShapeKindSpec::Plane
-                                        | ShapeKindSpec::Rect { .. }
-                                        | ShapeKindSpec::HalfPlane { .. }
-                                        | ShapeKindSpec::Strip { .. }
-                                )
-                            }) =>
+                    MaskSpec::Clip { region, .. } => {
+                        let mut visiting_vars = HashSet::new();
+                        if region_source_is_straight_convex_clip(region, &project, &mut visiting_vars)
                         {
                             None
+                        } else {
+                            Some(
+                                "only intersections of straight-sided strips, rectangles and half-planes are clipped; other geometry is skipped",
+                            )
                         }
-                        _ => Some(
-                            "only intersections of straight-sided strips, rectangles and half-planes are clipped; other geometry is skipped",
-                        ),
-                    },
+                    }
                 };
                 if let Some(message) = warning {
                     diagnostics.push(
@@ -4879,6 +4871,110 @@ fn compile_node_kind(
     })
 }
 
+fn shape_is_straight_convex_clip(
+    shape_id: &str,
+    shapes: &BTreeMap<String, ShapeSpec>,
+    visiting: &mut HashSet<String>,
+) -> bool {
+    if !visiting.insert(shape_id.to_string()) {
+        return false;
+    }
+    let ok = match shapes.get(shape_id).map(|s| &s.kind) {
+        Some(
+            ShapeKindSpec::Empty
+            | ShapeKindSpec::Plane
+            | ShapeKindSpec::Rect { .. }
+            | ShapeKindSpec::HalfPlane { .. }
+            | ShapeKindSpec::Strip { .. },
+        ) => true,
+        Some(ShapeKindSpec::Use { source }) => {
+            shape_is_straight_convex_clip(source, shapes, visiting)
+        }
+        Some(ShapeKindSpec::Intersect { inputs }) => inputs
+            .iter()
+            .all(|inp| shape_is_straight_convex_clip(inp, shapes, visiting)),
+        _ => false,
+    };
+    visiting.remove(shape_id);
+    ok
+}
+
+fn shape_expr_is_straight_convex_clip(
+    expr: &ExprAst,
+    project: &PzcProject,
+    visiting_shapes: &mut HashSet<String>,
+) -> bool {
+    match expr {
+        ExprAst::Path(segs) if segs.len() == 2 && segs[0] == "shapes" => {
+            shape_is_straight_convex_clip(&segs[1], &project.shapes, visiting_shapes)
+        }
+        ExprAst::Call { name, args } if name == "if" && args.len() == 3 => {
+            shape_expr_is_straight_convex_clip(&args[1], project, visiting_shapes)
+                && shape_expr_is_straight_convex_clip(&args[2], project, visiting_shapes)
+        }
+        _ => false,
+    }
+}
+
+fn region_expr_is_straight_convex_clip(
+    expr: &ExprAst,
+    project: &PzcProject,
+    visiting_vars: &mut HashSet<String>,
+) -> bool {
+    match expr {
+        ExprAst::Call { name, args } if name == "place" && args.len() == 2 => {
+            let mut visiting_shapes = HashSet::new();
+            shape_expr_is_straight_convex_clip(&args[0], project, &mut visiting_shapes)
+        }
+        ExprAst::Call { name, args } if name == "intersect" && args.len() == 2 => {
+            region_expr_is_straight_convex_clip(&args[0], project, visiting_vars)
+                && region_expr_is_straight_convex_clip(&args[1], project, visiting_vars)
+        }
+        ExprAst::Call { name, args } if name == "if" && args.len() == 3 => {
+            region_expr_is_straight_convex_clip(&args[1], project, visiting_vars)
+                && region_expr_is_straight_convex_clip(&args[2], project, visiting_vars)
+        }
+        ExprAst::Path(segs) if segs.len() == 2 && segs[0] == "vars" => {
+            let var_name = &segs[1];
+            if !visiting_vars.insert(var_name.clone()) {
+                return false;
+            }
+            let ok = match project.vars.get(var_name) {
+                Some(TypedProperty::Region(reg_src)) => {
+                    region_source_is_straight_convex_clip(reg_src, project, visiting_vars)
+                }
+                _ => false,
+            };
+            visiting_vars.remove(var_name);
+            ok
+        }
+        _ => false,
+    }
+}
+
+fn region_source_is_straight_convex_clip(
+    region: &PRegion,
+    project: &PzcProject,
+    visiting_vars: &mut HashSet<String>,
+) -> bool {
+    match region {
+        Source::Const(lit) => {
+            let mut visiting_shapes = HashSet::new();
+            shape_is_straight_convex_clip(&lit.shape, &project.shapes, &mut visiting_shapes)
+        }
+        Source::Track(track) => track.keys.iter().all(|k| {
+            let mut visiting_shapes = HashSet::new();
+            shape_is_straight_convex_clip(&k.value.shape, &project.shapes, &mut visiting_shapes)
+                && k.incoming.as_ref().is_none_or(|inc| {
+                    shape_is_straight_convex_clip(&inc.shape, &project.shapes, &mut visiting_shapes)
+                })
+        }),
+        Source::Expr(src) => parse_expr(src).is_ok_and(|ast| {
+            region_expr_is_straight_convex_clip(&ast, project, visiting_vars)
+        }),
+    }
+}
+
 // Keep unused imports clean if needed.
 const _: Option<(
     &PBool,
@@ -4894,4 +4990,115 @@ const _: Option<(
 fn _keep_imports() {
     let _ = eval_continuous_track::<f64>;
     let _ = eval_continuous_track_sided::<f64>;
+}
+
+#[cfg(test)]
+mod clip_warning_tests {
+    use crate::ast::parse_project_str;
+    use crate::compiler::CompiledProject;
+
+    fn validate_warnings(json: &str) -> Vec<String> {
+        let project = parse_project_str(json).expect("valid PZC JSON");
+        let compiled = CompiledProject::compile(project).expect("compiles cleanly");
+        compiled.diagnostics.into_iter().map(|d| d.message).collect()
+    }
+
+    #[test]
+    fn dynamic_straight_clip_expressions_tracks_and_vars_emit_no_warning() {
+        let json = r#"{
+            "format": "pzc/1",
+            "mode": "generic/1",
+            "music": "bgm",
+            "assets": { "bgm": { "kind": "audio", "path": "bgm.ogg" } },
+            "timing": { "tempo": 120 },
+            "shapes": {
+                "s_plane": { "kind": "plane" },
+                "s_half": { "kind": "halfPlane", "normal": [0, 1], "offset": 0 },
+                "s_rect": { "kind": "rect", "size": [400, 200] },
+                "s_strip": { "kind": "strip", "axis": "x", "halfWidth": 100 },
+                "s_use": { "kind": "use", "source": "s_half" },
+                "s_inter": { "kind": "intersect", "inputs": ["s_rect", "s_strip"] },
+                "s_circle": { "kind": "circle", "radius": 80 }
+            },
+            "vars": {
+                "safe_clip": {
+                    "type": "region",
+                    "value": { "expr": "if(beat >= 0, place(shapes.s_plane, node.rail.world), place(shapes.s_use, node.rail.world))" }
+                }
+            },
+            "nodes": [
+                { "id": "rail", "kind": "group" },
+                {
+                    "id": "n_ok_if",
+                    "kind": "note",
+                    "parent": "rail",
+                    "type": "hold",
+                    "at": { "beat": 4 },
+                    "until": { "beat": 8 },
+                    "masks": [
+                        {
+                            "kind": "clip",
+                            "region": { "expr": "if(distance >= 0, place(shapes.s_plane, node.rail.world), place(shapes.s_half, node.rail.world))" }
+                        },
+                        {
+                            "kind": "clip",
+                            "region": { "expr": "intersect(place(shapes.s_rect, node.rail.world), place(shapes.s_strip, node.rail.world))" }
+                        },
+                        {
+                            "kind": "clip",
+                            "region": { "expr": "vars.safe_clip" }
+                        },
+                        {
+                            "kind": "clip",
+                            "region": {
+                                "over": "beat",
+                                "keys": [
+                                    { "at": 0, "value": { "shape": "s_plane" } },
+                                    { "at": 4, "value": { "shape": "s_inter", "space": "rail" } }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let warnings = validate_warnings(json);
+        assert!(
+            warnings.is_empty(),
+            "expected zero warnings for statically safe straight clips, got: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn mixed_circle_branch_still_emits_clip_warning() {
+        let json = r##"{
+            "format": "pzc/1",
+            "mode": "generic/1",
+            "music": "bgm",
+            "assets": { "bgm": { "kind": "audio", "path": "bgm.ogg" } },
+            "timing": { "tempo": 120 },
+            "shapes": {
+                "s_plane": { "kind": "plane" },
+                "s_circle": { "kind": "circle", "radius": 80 }
+            },
+            "nodes": [
+                { "id": "rail", "kind": "group" },
+                {
+                    "id": "n_mixed",
+                    "kind": "shape",
+                    "geometry": { "shape": "s_plane" },
+                    "fill": "#ffffffff",
+                    "masks": [
+                        {
+                            "kind": "clip",
+                            "region": { "expr": "if(beat >= 2, place(shapes.s_plane, node.rail.world), place(shapes.s_circle, node.rail.world))" }
+                        }
+                    ]
+                }
+            ]
+        }"##;
+        let warnings = validate_warnings(json);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("straight-sided strips"));
+    }
 }
