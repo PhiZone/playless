@@ -884,3 +884,67 @@ fn native_mode_patch_preserves_asset_bindings_and_scene_inspectable_picks_and_ov
         "overlay must emit quads above HUD sort key"
     );
 }
+
+#[test]
+fn offscreen_line_far_distance_notes_render_when_visible_on_stage() {
+    // Verifies stage-space frustum culling when a judge line is positioned far off-screen
+    // (`y = +8000 du`) so notes with large positive `note_distance` project onto the visible stage.
+    let src = r##"{
+        "format": "pzc/1",
+        "mode": "phigros/1",
+        "music": "bgm",
+        "assets": { "bgm": { "kind": "audio", "path": "bgm.ogg" } },
+        "timing": { "tempo": 120 },
+        "scrolls": { "fast": { "unit": "duPerSecond", "speed": 4000 } },
+        "nodes": [
+            { "id": "rail", "kind": "group", "transform": { "position": [0, 8000] } },
+            { "id": "tap_visible", "kind": "note", "parent": "rail", "type": "tap", "at": { "beat": 4 }, "scroll": "fast", "transform": { "position": [0, 0] } },
+            { "id": "hold_visible", "kind": "note", "parent": "rail", "type": "hold", "at": { "beat": 4 }, "until": { "beat": [4, 1, 4] }, "scroll": "fast", "transform": { "position": [200, 0] } },
+            { "id": "tap_far_offscreen", "kind": "note", "parent": "rail", "type": "tap", "at": { "beat": 30 }, "scroll": "fast", "transform": { "position": [0, 0] } }
+        ]
+    }"##;
+    let mode = PhigrosMode::from_json_str(
+        src,
+        PhigrosConfig {
+            autoplay: true,
+            ..Default::default()
+        },
+    )
+    .expect("load offscreen-line chart");
+
+    let vp = crate::mode::viewport_px(1920, 1080);
+    let ctx = EvalContext {
+        music_time: MusicTime::from_secs_f64(0.0),
+        viewport: vp,
+    };
+    let mut packet = FramePacket::default();
+    mode.build_frame(&ctx, &mut packet);
+
+    let tap_quads = packet
+        .layers
+        .iter()
+        .flat_map(|l| l.quads.iter())
+        .filter(|q| {
+            q.texture == crate::PhigrosTextureSlots::TAP
+                || q.texture == crate::PhigrosTextureSlots::TAP_HL
+        })
+        .count();
+    let hold_draws = packet
+        .layers
+        .iter()
+        .flat_map(|l| l.meshes.iter())
+        .filter(|m| {
+            m.texture == crate::PhigrosTextureSlots::HOLD_BODY
+                || m.texture == crate::PhigrosTextureSlots::HOLD_BODY_HL
+        })
+        .count();
+
+    assert_eq!(
+        tap_quads, 1,
+        "only the on-stage far-distance tap (y=0) should render while the y=-52000 tap stays culled"
+    );
+    assert_eq!(
+        hold_draws, 1,
+        "on-stage far-distance hold crossing stage center must not be culled by local note_distance"
+    );
+}

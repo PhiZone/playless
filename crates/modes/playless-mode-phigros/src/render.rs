@@ -756,16 +756,34 @@ pub fn build_phigros_frame(
                     }
                 }
 
-                let vis_cull_du = stage.stage_du[0].hypot(stage.stage_du[1]) + 400.0;
+                // Stage-space frustum culling (NOT local `note_distance`!): a judge line parked far
+                // off-screen (e.g. `moveY = -8000`) can project notes at `note_distance = +8000`
+                // directly onto the visible stage, so culling must test actual stage coordinates.
+                let half_stage_x = stage.stage_du[0] * 0.5;
+                let half_stage_y = stage.stage_du[1] * 0.5;
+                let note_scale_mag = pose
+                    .transform
+                    .scale[0]
+                    .abs()
+                    .max(pose.transform.scale[1].abs())
+                    .max(opts.user_note_scale as f64)
+                    .max(1.0);
+                let cull_margin_du = 400.0 * note_scale_mag;
+                let cull_bound_x = half_stage_x + cull_margin_du;
+                let cull_bound_y = half_stage_y + cull_margin_du;
                 let has_path_point_anims = compiled
                     .animators
                     .iter()
                     .any(|a| a.sample == crate::pzc::ast::AnimatorSample::PathPoint);
-                if note_kind != NoteType::Hold
-                    && !has_path_point_anims
-                    && pose.note_distance.abs() > vis_cull_du
-                {
-                    continue;
+                if note_kind != NoteType::Hold && !has_path_point_anims {
+                    let note_stage = pose.landing.transform_point([0.0, -pose.note_distance]);
+                    if !note_stage[0].is_finite()
+                        || !note_stage[1].is_finite()
+                        || note_stage[0].abs() > cull_bound_x
+                        || note_stage[1].abs() > cull_bound_y
+                    {
+                        continue;
+                    }
                 }
 
                 let default_z = match note_kind {
@@ -830,11 +848,20 @@ pub fn build_phigros_frame(
                         .unwrap_or(note_info.at_scroll_pos)
                         - scroll.position_at(music_sec, &compiled.timeline);
                     let tail_dist = raw_tail_dist * mult + offset;
-                    if !has_path_point_anims
-                        && ((head_dist > vis_cull_du && tail_dist > vis_cull_du)
-                            || (head_dist < -vis_cull_du && tail_dist < -vis_cull_du))
-                    {
-                        continue;
+                    if !has_path_point_anims {
+                        let head_st = pose.landing.transform_point([0.0, -head_dist]);
+                        let tail_st = pose.landing.transform_point([0.0, -tail_dist]);
+                        if !head_st[0].is_finite()
+                            || !head_st[1].is_finite()
+                            || !tail_st[0].is_finite()
+                            || !tail_st[1].is_finite()
+                            || (head_st[0] < -cull_bound_x && tail_st[0] < -cull_bound_x)
+                            || (head_st[0] > cull_bound_x && tail_st[0] > cull_bound_x)
+                            || (head_st[1] < -cull_bound_y && tail_st[1] < -cull_bound_y)
+                            || (head_st[1] > cull_bound_y && tail_st[1] > cull_bound_y)
+                        {
+                            continue;
+                        }
                     }
                     let dir_sign = if approaching_below { -1.0_f64 } else { 1.0_f64 };
                     let signed_len = (tail_dist - head_dist) * dir_sign;
@@ -895,21 +922,25 @@ pub fn build_phigros_frame(
                                 let mid_st = pose
                                     .landing
                                     .transform_point([look_off[0], look_off[1] - mid_d]);
-                                let mpx = stage.stage_to_px(mid_st);
-                                out.push_quad(
-                                    LAYER_STAGE,
-                                    note_sort,
-                                    QuadDraw::textured(
-                                        body_tex,
-                                        [mpx[0] as f32, mpx[1] as f32],
-                                        [body_w_px, (seg_h * stage.px_per_du) as f32],
-                                        rot_rad,
-                                        seg_uv,
-                                        col_f32,
-                                        BlendMode::Alpha,
-                                    ),
-                                );
-                                stats.quad_count += 1;
+                                if mid_st[0].abs() <= cull_bound_x + seg_h
+                                    && mid_st[1].abs() <= cull_bound_y + seg_h
+                                {
+                                    let mpx = stage.stage_to_px(mid_st);
+                                    out.push_quad(
+                                        LAYER_STAGE,
+                                        note_sort,
+                                        QuadDraw::textured(
+                                            body_tex,
+                                            [mpx[0] as f32, mpx[1] as f32],
+                                            [body_w_px, (seg_h * stage.px_per_du) as f32],
+                                            rot_rad,
+                                            seg_uv,
+                                            col_f32,
+                                            BlendMode::Alpha,
+                                        ),
+                                    );
+                                    stats.quad_count += 1;
+                                }
                                 cursor_d += dir_sign * seg_h;
                                 rem -= seg_h;
                             }
