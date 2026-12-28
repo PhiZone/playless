@@ -5,7 +5,7 @@ use playless_assets::{TextureData, with_default_cjk_fallback};
 use playless_draw::{FontId, ShaderId, TextureId};
 
 use crate::mode::PhigrosMode;
-use crate::pzc::PhizoneBundle;
+use crate::pzc::PzcBundle;
 use crate::respack::{PhigrosHitsounds, PhigrosResourcePack, PhigrosTextureSlots};
 use crate::rules::ResultRank;
 
@@ -161,7 +161,7 @@ pub fn apply_background_texture<S: PhigrosAssetSink>(
 /// clip specs for host audio mixers.
 pub fn pzc_hitsound_clip_specs(
     pack_hitsounds: &PhigrosHitsounds,
-    bundle: Option<&PhizoneBundle>,
+    bundle: Option<&PzcBundle>,
     mode: &mut PhigrosMode,
 ) -> Vec<HitsoundClipSpec> {
     let mut specs = vec![

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use crate::pzc::{
     ChannelSampleRequest, ChannelSamples, CompiledProject, Diagnostic, PatchReport,
-    PhigrosPzcSchema, PhizoneBundle, PhizoneProject, PzcPatch, SceneSnapshot,
+    PhigrosPzcSchema, PzcBundle, PzcProject, PzcPatch, SceneSnapshot,
 };
 use playless_core::{MusicTime, MusicalTimeline};
 use playless_draw::{FramePacket, QuadDraw, TextAlign, TextDraw, TextureId};
@@ -119,7 +119,7 @@ impl PhigrosMode {
     }
 
     pub fn from_project(
-        project: PhizoneProject,
+        project: PzcProject,
         config: PhigrosConfig,
     ) -> Result<Self, ModeError> {
         let compiled = crate::pzc::compile_project(project).map_err(|d| ModeError(d.to_string()))?;
@@ -127,7 +127,7 @@ impl PhigrosMode {
     }
 
     pub fn from_bundle(
-        bundle: &PhizoneBundle,
+        bundle: &PzcBundle,
         config: PhigrosConfig,
     ) -> Result<Self, ModeError> {
         let mut mode = Self::from_project(bundle.project.clone(), config)?;
@@ -1278,7 +1278,7 @@ pub fn viewport_px(w: u32, h: u32) -> ViewportMetrics {
     ViewportMetrics::from_physical(w, h)
 }
 
-/// Host GPU/asset registration sink for binding a `PhizoneBundle` to `PhigrosMode`.
+/// Host GPU/asset registration sink for binding a `PzcBundle` to `PhigrosMode`.
 pub trait PzcAssetSink {
     fn register_texture(&mut self, id: TextureId, data: &playless_assets::TextureData);
     fn register_truetype_font(
@@ -1293,7 +1293,7 @@ pub trait PzcAssetSink {
     ) -> Result<(), String>;
 }
 
-/// Summary of loaded and rejected assets from a `PhizoneBundle`.
+/// Summary of loaded and rejected assets from a `PzcBundle`.
 #[derive(Clone, Debug, Default)]
 pub struct PzcAssetLoadReport {
     pub images_loaded: usize,
@@ -1308,9 +1308,9 @@ pub struct PzcAssetLoadReport {
 }
 
 /// Decodes and binds all images, fonts, WGSL shaders, and collects audio/video assets
-/// from a `PhizoneBundle` into `PhigrosMode` + host GPU sink.
+/// from a `PzcBundle` into `PhigrosMode` + host GPU sink.
 pub fn apply_pzc_bundle_assets(
-    bundle: &PhizoneBundle,
+    bundle: &PzcBundle,
     mode: &mut PhigrosMode,
     sink: &mut dyn PzcAssetSink,
 ) -> PzcAssetLoadReport {

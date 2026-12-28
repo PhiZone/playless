@@ -1,4 +1,4 @@
-//! Canonical PhiZone 0.1.0 JSON serializer for [`PhizoneProject`].
+//! Canonical `pzc/1` JSON serializer for [`PzcProject`].
 //!
 //! Emits strict `pzc/1` JSON conforming to the canonical chart specification:
 //! - Whole beats serialize as integers; fractional beats serialize as floor-split `[whole, num, den]`

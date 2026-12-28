@@ -25,13 +25,13 @@ pub use ast::{
     AssetKind, AssetSpec, Axis, Diagnostic, DiagnosticSeverity, DiagnosticStage, EdgeKind,
     EffectFallback, EffectSpec, FillRule, GateRelease, HitPhasesSpec, HitSampleAt, HookOnce,
     HookTrigger, LayerOp, LinearColor, MaskSpec, MaskStage, MediaFit, MetaSpec, NodeKindSpec,
-    NodeKindTag, NodeSpec, PathOrient, PathOverflow, PhizoneProject, PZC_FORMAT_VERSION,
+    NodeKindTag, NodeSpec, PathOrient, PathOverflow, PZC_FORMAT_VERSION,
     PzcProject, ScrollUnit, ShaderDefault, ShaderInputSpec, ShapeKindSpec, ShapeSpec, StateValue,
     TextAlignSpec, ValueType, parse_project_str, parse_project_str_with_schema,
     parse_project_value, parse_project_value_with_schema,
 };
 pub use bundle::{
-    BundleLimits, DetectedFormat, PhizoneBundle, PzcBundle,
+    BundleLimits, DetectedFormat, PzcBundle,
     analyze_chart_capabilities_and_budgets, compute_bundle_hash, detect_json_text,
 };
 pub use channel::{

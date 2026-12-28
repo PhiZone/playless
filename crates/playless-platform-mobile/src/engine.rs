@@ -17,7 +17,7 @@ use playless_draw::{FontId as DrawFontId, ShaderId as DrawShaderId, TextureId as
 use playless_gameplay::compute_chart_hash;
 use playless_input::{InputDeviceId, PointerId, PointerPhase, RawInputEvent, RawInputKind};
 use playless_mode_api::{GameMode, ViewportMetrics};
-use playless_mode_phigros::pzc::{AssetKind, PhizoneBundle};
+use playless_mode_phigros::pzc::{AssetKind, PzcBundle};
 use playless_mode_phigros::rpe_compat::{
     BundleLoadOptions, RpeBundle, RpeMigrateOptions, migrate_rpe_bundle_to_pzc_bundle,
 };
@@ -460,7 +460,7 @@ pub struct MobileEngine {
     pending_inputs: Vec<RawInputEvent>,
     config: MobileConfig,
     pack: PhigrosResourcePack,
-    pzc_bundle: Option<PhizoneBundle>,
+    pzc_bundle: Option<PzcBundle>,
     rpe_bundle: Option<RpeBundle>,
     source_asset_map: HashMap<String, String>,
     diagnostics: Vec<String>,
@@ -1607,7 +1607,7 @@ pub fn resolve_event_host_time_anchored(
 
 fn decode_hitsounds_for_mode(
     pack: &PhigrosResourcePack,
-    bundle: Option<&PhizoneBundle>,
+    bundle: Option<&PzcBundle>,
     mode: &mut PhigrosMode,
     sr: u32,
 ) -> Result<Vec<PcmBuffer>, String> {

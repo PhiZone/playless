@@ -1278,9 +1278,6 @@ pub struct PzcProject {
     pub rules: RulesSpec,
 }
 
-/// Legacy alias retained for readability during transition; prefer [`PzcProject`].
-pub type PhizoneProject = PzcProject;
-
 // ============================================================================
 // Strict Parser Implementation
 // ============================================================================

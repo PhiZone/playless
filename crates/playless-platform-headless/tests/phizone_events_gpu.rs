@@ -3,7 +3,7 @@ use std::path::Path;
 use playless_core::MusicTime;
 use playless_draw::{FontId, FramePacket, ShaderId, TextureId};
 use playless_mode_api::{EvalContext, GameMode, StepContext, ViewportMetrics};
-use playless_mode_phigros::pzc::PhizoneBundle;
+use playless_mode_phigros::pzc::PzcBundle;
 use playless_mode_phigros::{
     PhigrosConfig, PhigrosMode, PzcAssetSink, apply_pzc_bundle_assets,
 };
@@ -52,7 +52,7 @@ fn events_pzp_gpu_readback_matches_spec_checkpoints() {
         chart_path.display()
     );
 
-    let mut bundle = PhizoneBundle::from_path(
+    let mut bundle = PzcBundle::from_path(
         &chart_path,
         playless_mode_phigros::pzc::BundleLimits::default(),
         false,

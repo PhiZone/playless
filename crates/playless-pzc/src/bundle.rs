@@ -9,7 +9,7 @@ use std::path::Path;
 
 use playless_assets::{ShaderBudget, validate_shader_wgsl};
 use playless_package::{
-    DetectedInput, PZC_FORMAT_V1, PackageLimits, PzpChartBudgets, PzpPackage,
+    DetectedInput, PackageLimits, PzpChartBudgets, PzpPackage,
     compute_chart_content_hash, inspect_image_header,
 };
 
@@ -55,9 +55,6 @@ pub struct PzcBundle {
     /// Deterministic BLAKE3 content hash over this chart's canonical JSON + referenced assets.
     pub content_hash: [u8; 32],
 }
-
-/// Legacy alias retained during transition; prefer [`PzcBundle`].
-pub type PhizoneBundle = PzcBundle;
 
 impl PzcBundle {
     #[cfg(not(target_arch = "wasm32"))]
@@ -309,18 +306,7 @@ impl PzcBundle {
 }
 
 pub fn detect_json_text(text: &str) -> DetectedFormat {
-    let trimmed = text.trim_start_matches('\u{FEFF}');
-    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(trimmed)
-        && let Some(serde_json::Value::String(fmt)) = map.get("format")
-    {
-        if fmt == PZC_FORMAT_V1 || fmt.starts_with("pzc/") {
-            return DetectedFormat::PzcChartJson;
-        }
-        if fmt.starts_with("pzp/") {
-            return DetectedFormat::PzpPackage;
-        }
-    }
-    DetectedFormat::Other
+    playless_package::detect_json_text(text).into()
 }
 
 pub fn compute_bundle_hash(

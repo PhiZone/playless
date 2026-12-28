@@ -19,7 +19,7 @@ pub use playless_pzc::{
     MetaSpec, ModeCapabilityDescriptor, ModeCapabilityDoc, ModeFieldDescriptor, ModeFieldDoc,
     ModeNoteTypeDescriptor, ModeNoteTypeDoc, ModeSchemaDescriptor, ModeSpatialDomain, ModeSpecId,
     ModeVarDescriptor, ModeVarDoc, NodeKindSpec, NodeKindTag, NodeSpec, PZC_FORMAT_VERSION,
-    PatchReport, PathOrient, PathOverflow, PermissiveModeSchema, PhizoneBundle, PhizoneProject,
+    PatchReport, PathOrient, PathOverflow, PermissiveModeSchema,
     PhizoneTimeline, PzcBundle, PzcModeSchema, PzcPatch, PzcProject, RuleEvalSnapshot,
     SAFE_INT_MAX, SAFE_INT_MIN, SampleDomain, SceneNodeSnapshot, SceneSnapshot, SceneStageSnapshot,
     SceneTransformSnapshot, ScrollUnit, ShaderDefault, ShaderInputSpec, ShapeKindSpec, ShapeSpec,

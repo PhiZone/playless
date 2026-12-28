@@ -1,7 +1,7 @@
 //! RPE/PEZ archive parsing, GLSL shader rewriting, and RPE-to-PZC (`phigros/1`) migration.
 //!
 //! PZC (`pzc/1`) is the sole native playback format in `playless`. This module converts
-//! RPE/PEZ inputs into native `PhizoneBundle` / `.pzp` artifacts without maintaining a
+//! RPE/PEZ inputs into native `PzcBundle` / `.pzp` artifacts without maintaining a
 //! parallel runtime.
 
 pub mod bundle;

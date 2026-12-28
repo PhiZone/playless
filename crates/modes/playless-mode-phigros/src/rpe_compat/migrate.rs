@@ -3,7 +3,7 @@
 //! Reads raw RPE JSON and `extra.json` directly (never reconstructing from lossy legacy IR) and
 //! supports two explicit, non-overlapping goals:
 //!
-//! 1. [`RpeCompatMode::MigrateIntent`]: Translates RPE author intent into a real [`PhizoneProject`]
+//! 1. [`RpeCompatMode::MigrateIntent`]: Translates RPE author intent into a real [`PzcProject`]
 //!    (`format: "pzc/1"`) and compiles it into [`CompiledProject`] -> [`NativePhigrosMode`] (the
 //!    exact same runtime engine as native `pzc/1` charts), emitting an explicit
 //!    [`RpeMigrationReport`] and generated shader / sprite-sheet assets ready for `.pzp` packing.
@@ -32,7 +32,7 @@ use crate::pzc::ast::{
     AnimatorTargetSpec, AssetKind, AssetSpec, Axis, Ease, EdgeKind, EffectFallback, EffectSpec,
     FeedbackSpec, HitSampleAt, HitSpec, KeyAt, Keyframe, LayerOp, LinearColor, MaskSpec,
     MediaFit, MetaSpec, NodeKindSpec, NodeKindTag, NodeSpec, NumberLayer,
-    PZC_FORMAT_VERSION, PColor, PInt, PNumber, PVec2, PhizoneProject, PlaybackSpec, RegionLiteral,
+    PZC_FORMAT_VERSION, PColor, PInt, PNumber, PVec2, PzcProject, PlaybackSpec, RegionLiteral,
     RulesSpec, ScrollSpec, ScrollUnit, SelectorOp, ShaderDefault, ShaderInputSpec, ShapeKindSpec,
     ShapeSpec, SheetSpec, Source, SpriteFrameSpec, StageAspectSpec, StageSpec, TextAlignSpec,
     TextStyleSpec, Track, TrackOver, TransformSpec, TypedProperty, Vec2Source,
@@ -135,7 +135,7 @@ impl RpeMigrationReport {
 
 /// Output of migrating raw RPE JSON + `extra.json` into a compiled native `pzc/1` project.
 pub struct RpeMigratedChart {
-    pub project: PhizoneProject,
+    pub project: PzcProject,
     pub compiled: CompiledProject,
     pub report: RpeMigrationReport,
     /// Generated package-root-relative files (`.wgsl` shaders, animated sprite-sheet PNGs).
@@ -2023,7 +2023,7 @@ fn validated_father(line_idx: usize, lines: &[RawJudgeLine]) -> Option<usize> {
 }
 
 /// Migrates raw RPE JSON (and optional `extra.json`) directly into a native `pzc/1`
-/// [`PhizoneProject`] and compiles it into [`CompiledProject`].
+/// [`PzcProject`] and compiles it into [`CompiledProject`].
 pub fn migrate_rpe_to_pzc(
     chart_json: &str,
     extra_json: Option<&str>,
@@ -3930,7 +3930,7 @@ pub fn migrate_rpe_to_pzc_with_files(
         }
     }
 
-    let project = PhizoneProject {
+    let project = PzcProject {
         format: PZC_FORMAT_VERSION.to_string(),
         mode: phigros_mode_spec_v1(),
         requires: Vec::new(),
@@ -3996,20 +3996,20 @@ pub fn migrate_rpe_to_pzc_with_files(
 }
 
 /// Migrates an extracted [`RpeBundle`] into a self-contained `.pzp` (`pzp/1`) package archive,
-/// Migrates an [`RpeBundle`] into an in-memory [`crate::pzc::PhizoneBundle`] ready for
+/// Migrates an [`RpeBundle`] into an in-memory [`crate::pzc::PzcBundle`] ready for
 /// [`NativePhigrosMode::from_bundle`] and [`crate::apply_pzc_bundle_assets`].
 ///
 /// When `include_video_bytes` is `false` (for streaming web/mobile video hosts), video files
-/// are omitted from `PhizoneBundle.files` so hosts can stream them from `bundle.video_sources`.
+/// are omitted from `PzcBundle.files` so hosts can stream them from `bundle.video_sources`.
 pub fn migrate_rpe_bundle_to_pzc_bundle(
     bundle: &RpeBundle,
     opts: &RpeMigrateOptions,
     max_texture_dim: Option<u32>,
     include_video_bytes: bool,
-) -> Result<(crate::pzc::PhizoneBundle, RpeMigratedChart), ModeError> {
+) -> Result<(crate::pzc::PzcBundle, RpeMigratedChart), ModeError> {
     let (migrated, package_files, chart_json, content_hash) =
         collect_migrated_rpe_bundle(bundle, opts, max_texture_dim, include_video_bytes)?;
-    let pzc_bundle = crate::pzc::PhizoneBundle {
+    let pzc_bundle = crate::pzc::PzcBundle {
         source_label: bundle
             .title_override
             .clone()

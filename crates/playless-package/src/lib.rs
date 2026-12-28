@@ -782,7 +782,7 @@ fn validate_manifest(m: &PzpManifest) -> Result<(), PackageError> {
     Ok(())
 }
 
-fn detect_json_text(text: &str) -> DetectedInput {
+pub fn detect_json_text(text: &str) -> DetectedInput {
     let trimmed = text.trim_start_matches('\u{FEFF}');
     if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(trimmed)
         && let Some(serde_json::Value::String(fmt)) = map.get("format")

@@ -13,7 +13,7 @@ mod web_impl {
         InputDeviceId, KeyCode, PointerId, PointerPhase, RawInputEvent, RawInputKind,
     };
     use playless_mode_api::{AspectPolicy, AudioTrigger, GameMode, ViewportMetrics};
-    use playless_mode_phigros::pzc::{AssetKind, NodeKindSpec, PhizoneBundle};
+    use playless_mode_phigros::pzc::{AssetKind, NodeKindSpec, PzcBundle};
     use playless_mode_phigros::rpe_compat::{
         BundleLoadOptions, RpeBundle, RpeMigrateOptions, migrate_rpe_bundle_to_pzc_bundle,
         migrate_rpe_to_pzc,
@@ -96,7 +96,7 @@ mod web_impl {
         bg_luminance: f32,
         pack_name: String,
         bundle_audio: Option<(String, Vec<u8>)>,
-        pzc_bundle: Option<PhizoneBundle>,
+        pzc_bundle: Option<PzcBundle>,
         source_asset_map: HashMap<String, String>,
         diagnostics: Vec<String>,
         aspect_code: u32,

@@ -26,7 +26,7 @@ use playless_mode_api::{EvalContext, GameMode, StepContext, ViewportMetrics};
 use playless_mode_phigros::pzc::bundle::analyze_chart_capabilities_and_budgets;
 use playless_mode_phigros::pzc::{
     AssetKind, BundleLimits, CompiledProject, DetectedFormat, NoteType, PZC_FORMAT_VERSION,
-    PhizoneBundle,
+    PzcBundle,
 };
 use playless_mode_phigros::{
     CUSTOM_HITSOUND_BASE, ChartFlip, PhigrosConfig, PhigrosMode, PhigrosResourcePack,
@@ -130,7 +130,7 @@ struct PzcVideoHost {
 
 impl PzcVideoHost {
     fn open_from_bundle(
-        bundle: &PhizoneBundle,
+        bundle: &PzcBundle,
         video_assets: &[(String, String)],
         mode: &mut PhigrosMode,
         export_fps: Option<f64>,
@@ -284,8 +284,8 @@ fn load_pzc_bundle(
     path: &Path,
     chart_id: Option<&str>,
     require_assets: bool,
-) -> Result<PhizoneBundle, String> {
-    if let Ok(DetectedFormat::Other) = PhizoneBundle::detect_path(path) {
+) -> Result<PzcBundle, String> {
+    if let Ok(DetectedFormat::Other) = PzcBundle::detect_path(path) {
         let rpe = playless_mode_phigros::rpe_compat::RpeBundle::from_path(
             path,
             None,
@@ -311,7 +311,7 @@ fn load_pzc_bundle(
 }
 
 fn decode_pzc_music(
-    bundle: &PhizoneBundle,
+    bundle: &PzcBundle,
     mode: &PhigrosMode,
     sr: u32,
 ) -> Result<(PcmBuffer, f64), String> {
@@ -633,7 +633,7 @@ pub fn cmd_check_chart(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let path = path.ok_or_else(|| "check-chart requires a chart path".to_string())?;
-    let detected = PhizoneBundle::detect_path(&path)
+    let detected = PzcBundle::detect_path(&path)
         .map_err(|d| format!("format detection failed for `{}`: {d}", path.display()))?;
 
     match detected {
