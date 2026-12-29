@@ -459,6 +459,14 @@ pub fn pzc_v1_schema(known_modes: &[&dyn PzcModeSchema]) -> Schema {
     );
     defs.insert("TrackAsset".into(), track_schema(r("Id"), false, false));
     defs.insert(
+        "NullableId".into(),
+        json!({ "oneOf": [r("Id"), { "type": "null" }] }),
+    );
+    defs.insert(
+        "TrackNullableAsset".into(),
+        track_schema(r("NullableId"), false, false),
+    );
+    defs.insert(
         "TrackRegion".into(),
         track_schema(r("RegionLit"), false, false),
     );
@@ -633,6 +641,10 @@ pub fn pzc_v1_schema(known_modes: &[&dyn PzcModeSchema]) -> Schema {
         source_schema(json!({ "type": "string" }), "TrackText"),
     );
     defs.insert("PAsset".into(), source_schema(r("Id"), "TrackAsset"));
+    defs.insert(
+        "PNullableAsset".into(),
+        source_schema(r("NullableId"), "TrackNullableAsset"),
+    );
     defs.insert(
         "PRegion".into(),
         source_schema(r("RegionLit"), "TrackRegion"),
@@ -1298,7 +1310,7 @@ pub fn pzc_v1_schema(known_modes: &[&dyn PzcModeSchema]) -> Schema {
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "font": r("PAsset"),
+                "font": r("PNullableAsset"),
                 "fallback": { "type": "array", "items": r("Id") },
                 "size": r("PNumber"),
                 "tracking": r("PNumber"),
@@ -1307,6 +1319,7 @@ pub fn pzc_v1_schema(known_modes: &[&dyn PzcModeSchema]) -> Schema {
                 "direction": { "enum": ["auto", "ltr", "rtl"] },
                 "writingMode": { "enum": ["horizontal", "verticalRL", "verticalLR"] },
                 "align": { "enum": ["start", "center", "end", "justify"] },
+                "anchor": r("PVec2"),
                 "wrap": { "enum": ["word", "grapheme", "none"] },
                 "overflow": { "enum": ["clip", "ellipsis", "visible"] },
                 "axes": id_map_of(r("PNumber")),
@@ -2309,6 +2322,62 @@ mod tests {
             .expect("anchors chart must parse");
         assert!(base_v.is_valid(&anchors_chart));
         assert!(mode_v.is_valid(&anchors_chart));
+
+        // TextStyle.anchor and nullable TextStyle.font track check
+        let rich_text_chart = json!({
+            "format": "pzc/1",
+            "mode": "phigros/1",
+            "music": "bgm",
+            "assets": {
+                "bgm": { "kind": "audio", "path": "bgm.ogg" },
+                "f_custom": { "kind": "font", "path": "custom.ttf" }
+            },
+            "timing": { "tempo": 120 },
+            "nodes": [
+                {
+                    "id": "t_dyn",
+                    "kind": "text",
+                    "content": "line 1\nline 2",
+                    "style": {
+                        "font": {
+                            "over": "beat",
+                            "keys": [
+                                { "at": 0, "value": null },
+                                { "at": 2, "value": "f_custom" },
+                                { "at": 4, "value": null }
+                            ]
+                        },
+                        "align": "start",
+                        "anchor": [1, 0]
+                    }
+                },
+                {
+                    "id": "t_default",
+                    "kind": "text",
+                    "content": "default font",
+                    "style": {
+                        "font": null,
+                        "anchor": {
+                            "over": "beat",
+                            "keys": [
+                                { "at": 0, "value": [0, 0.5], "ease": "linear" },
+                                { "at": 4, "value": [1, 1] }
+                            ]
+                        }
+                    }
+                }
+            ]
+        });
+        let rich_text_str = serde_json::to_string(&rich_text_chart).unwrap();
+        let parsed_rt = parse_project_str_with_schema(&rich_text_str, &TestPhigrosSchema)
+            .expect("rich text chart with anchor & nullable font must parse");
+        crate::CompiledProject::compile_with_schema(parsed_rt.clone(), &TestPhigrosSchema)
+            .expect("rich text chart must compile");
+        assert!(base_v.is_valid(&rich_text_chart));
+        assert!(mode_v.is_valid(&rich_text_chart));
+        let rt_roundtrip = parsed_rt.to_json_value();
+        assert!(base_v.is_valid(&rt_roundtrip));
+        assert!(mode_v.is_valid(&rt_roundtrip));
     }
 
     #[test]
@@ -2375,6 +2444,14 @@ mod tests {
             (
                 "scoreCrossedUp hook with set command",
                 json!({"format":"pzc/1","mode":"phigros/1","music":"s","assets":{"s":{"kind":"audio","path":"a.ogg"}},"timing":{"tempo":120},"nodes":[{"id":"g","kind":"group"}],"rules":{"state":{"x":0},"hooks":[{"id":"h","on":"scoreCrossedUp","threshold":100,"do":[{"op":"set","target":"x","value":1}]}]}}),
+            ),
+            (
+                "text style font empty string",
+                json!({"format":"pzc/1","mode":"phigros/1","music":"s","assets":{"s":{"kind":"audio","path":"a.ogg"}},"timing":{"tempo":120},"nodes":[{"id":"t","kind":"text","content":"hi","style":{"font":""}}]}),
+            ),
+            (
+                "text style font track empty string",
+                json!({"format":"pzc/1","mode":"phigros/1","music":"s","assets":{"s":{"kind":"audio","path":"a.ogg"}},"timing":{"tempo":120},"nodes":[{"id":"t","kind":"text","content":"hi","style":{"font":{"over":"beat","keys":[{"at":0,"value":""}]}}}]}),
             ),
         ];
 

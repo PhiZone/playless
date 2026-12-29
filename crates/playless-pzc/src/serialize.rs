@@ -957,7 +957,17 @@ fn sheet_to_json(s: &SheetSpec) -> Value {
 fn text_style_to_json(s: &TextStyleSpec) -> Option<Value> {
     let mut obj = Map::new();
     if let Some(f) = &s.font {
-        obj.insert("font".into(), source_to_json(f, &|x| json!(x), false));
+        obj.insert(
+            "font".into(),
+            source_to_json(
+                f,
+                &|x| match x {
+                    Some(id) => json!(id),
+                    None => Value::Null,
+                },
+                false,
+            ),
+        );
     }
     if !s.fallback.is_empty() {
         obj.insert("fallback".into(), json!(s.fallback));
@@ -1004,6 +1014,9 @@ fn text_style_to_json(s: &TextStyleSpec) -> Option<Value> {
                 TextAlignSpec::Justify => "justify",
             }),
         );
+    }
+    if let Some(anc) = &s.anchor {
+        obj.insert("anchor".into(), pvec2_to_json(anc));
     }
     if let Some(w) = s.wrap {
         obj.insert(

@@ -89,6 +89,7 @@ pub struct TextRun {
     pub size_px: f32,
     pub color: [f32; 4],
     pub align: TextAlign,
+    pub anchor: [f32; 2],
     pub font: FontId,
     pub rotation: f32,
     pub scale: [f32; 2],
@@ -97,6 +98,15 @@ pub struct TextRun {
 }
 
 impl TextRun {
+    #[inline]
+    pub const fn default_anchor_for_align(align: TextAlign) -> [f32; 2] {
+        match align {
+            TextAlign::Left => [0.0, 0.5],
+            TextAlign::Center => [0.5, 0.5],
+            TextAlign::Right => [1.0, 0.5],
+        }
+    }
+
     #[inline]
     pub fn new(
         pos: [f32; 2],
@@ -110,6 +120,7 @@ impl TextRun {
             size_px,
             color,
             align,
+            anchor: Self::default_anchor_for_align(align),
             font: FontId::DEFAULT,
             rotation: 0.0,
             scale: [1.0, 1.0],
@@ -261,6 +272,7 @@ fn convert_draw_batch(
                 draw::TextAlign::Center => TextAlign::Center,
                 draw::TextAlign::Right => TextAlign::Right,
             },
+            anchor: t.anchor,
             font: FontId(t.font.0),
             rotation: t.rotation,
             scale: t.scale,
@@ -361,6 +373,7 @@ impl RenderScene {
                         draw::TextAlign::Center => TextAlign::Center,
                         draw::TextAlign::Right => TextAlign::Right,
                     },
+                    anchor: t.anchor,
                     font: FontId(t.font.0),
                     rotation: t.rotation,
                     scale: t.scale,

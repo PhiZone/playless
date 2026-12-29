@@ -31,7 +31,7 @@ use crate::pzc::ast::{
     AnimatorGroupBy, AnimatorOpSpec, AnimatorSample, AnimatorSelectorSpec, AnimatorSpec,
     AnimatorTargetSpec, AssetKind, AssetSpec, Axis, Ease, EdgeKind, EffectFallback, EffectSpec,
     FeedbackSpec, HitSampleAt, HitSpec, KeyAt, Keyframe, LayerOp, LinearColor, MaskSpec,
-    MediaFit, MetaSpec, NodeKindSpec, NodeKindTag, NodeSpec, NumberLayer,
+    MediaFit, MetaSpec, NodeKindSpec, NodeKindTag, NodeSpec, NumberLayer, PNullableAsset,
     PZC_FORMAT_VERSION, PColor, PInt, PNumber, PVec2, PzcProject, PlaybackSpec, RegionLiteral,
     RulesSpec, ScrollSpec, ScrollUnit, SelectorOp, ShaderDefault, ShaderInputSpec, ShapeKindSpec,
     ShapeSpec, SheetSpec, Source, SpriteFrameSpec, StageAspectSpec, StageSpec, TextAlignSpec,
@@ -388,10 +388,7 @@ impl TextTrack {
             return None;
         }
         if t_sec < self.events[0].start_sec {
-            return Some((
-                strip_p_marker(&self.events[0].start),
-                self.events[0].font.clone(),
-            ));
+            return Some((String::new(), None));
         }
         let idx = self
             .events
@@ -824,6 +821,7 @@ fn rpe_kind_to_pzc_ease(kind: u8) -> Ease {
         26 => Ease::EaseOutBounce,
         27 => Ease::EaseInBounce,
         28 => Ease::EaseInOutBounce,
+        29 => Ease::EaseInOutElastic,
         _ => Ease::Linear,
     }
 }
@@ -856,6 +854,17 @@ fn build_line_timeline(raw_bpm: &[RawBpmEntry], bpm_factor: f64) -> MusicalTimel
                 bpm,
             });
         }
+    }
+    if let Some(first) = deduped.first().copied()
+        && first.start_beat > Beat::ZERO
+    {
+        deduped.insert(
+            0,
+            TempoChange {
+                start_beat: Beat::ZERO,
+                bpm: first.bpm,
+            },
+        );
     }
     let tm = TempoMap::new(&deduped, playless_core::MusicTime::ZERO)
         .unwrap_or_else(|_| TempoMap::constant(120.0).unwrap());
@@ -953,7 +962,7 @@ fn easing_spec_from_raw(
     let has_bezier = bezier == 1 && bezier_points.is_some_and(|p| p.len() >= 4);
     let kind = u8::try_from(easing_type)
         .ok()
-        .filter(|&k| (1..=28).contains(&k))
+        .filter(|&k| (1..=29).contains(&k))
         .unwrap_or(1);
     EasingSpec {
         kind,
@@ -1534,7 +1543,7 @@ fn convert_speed_layers_to_scroll(
     )
 }
 
-/// Converts RPE text events into `pzc/1` content + optional custom font asset source.
+/// Converts RPE text events into `pzc/1` content + optional nullable font asset source.
 fn convert_text_events(
     raw: &[RawTextEvent],
     timeline: &MusicalTimeline,
@@ -1544,49 +1553,70 @@ fn convert_text_events(
     source_asset_map: &mut BTreeMap<String, String>,
     registered_fonts: &mut HashMap<String, String>,
     report: &mut RpeMigrationReport,
-) -> Result<(Source<String>, Option<Source<String>>), ModeError> {
+) -> Result<(Source<String>, Option<PNullableAsset>), ModeError> {
     let track = TextTrack::new(raw.iter().map(|event| event.to_event(timeline)).collect());
     let ptr = format!("{line_ptr}/extended/textEvents");
 
-    // Register any custom font references and build a discrete font track if used.
-    let mut font_keys: Vec<Keyframe<String>> = Vec::new();
-    for ev in &track.events {
-        if let Some(ref f_name) = ev.font {
-            let asset_id = registered_fonts
-                .entry(f_name.clone())
-                .or_insert_with(|| {
-                    let id = sanitize_id("font_", f_name);
-                    let rel = normalize_subdir_asset_path("assets/fonts", f_name, "font.ttf");
-                    source_asset_map.insert(rel.clone(), f_name.clone());
-                    assets.insert(
-                        id.clone(),
-                        AssetSpec {
-                            kind: AssetKind::Font,
-                            path: rel,
-                            inputs: BTreeMap::new(),
-                        },
-                    );
-                    id
-                })
-                .clone();
-            if font_keys.last().is_none_or(|k| k.value != asset_id) {
+    // Register any custom font references and build a discrete nullable font track so events
+    // without a custom font cleanly revert to `null` (host/pack default font).
+    let has_custom_font = track.events.iter().any(|ev| ev.font.is_some());
+    let font_source = if has_custom_font {
+        let mut font_keys: Vec<Keyframe<Option<String>>> = Vec::new();
+        for ev in &track.events {
+            let opt_id = ev.font.as_ref().map(|f_name| {
+                registered_fonts
+                    .entry(f_name.clone())
+                    .or_insert_with(|| {
+                        let id = sanitize_id("font_", f_name);
+                        let rel = normalize_subdir_asset_path("assets/fonts", f_name, "font.ttf");
+                        source_asset_map.insert(rel.clone(), f_name.clone());
+                        assets.insert(
+                            id.clone(),
+                            AssetSpec {
+                                kind: AssetKind::Font,
+                                path: rel,
+                                inputs: BTreeMap::new(),
+                            },
+                        );
+                        id
+                    })
+                    .clone()
+            });
+            let at_sec = ev.start_sec + origin;
+            if let Some(last) = font_keys.last_mut()
+                && (last.at.as_f64() - at_sec).abs() <= 1e-11
+            {
+                last.value = opt_id;
+            } else if font_keys.last().is_none_or(|k| k.value != opt_id) {
                 font_keys.push(Keyframe {
-                    at: KeyAt::Number(ev.start_sec + origin),
-                    value: asset_id,
+                    at: KeyAt::Number(at_sec),
+                    value: opt_id,
                     incoming: None,
                     ease: Some(Ease::Step),
                     ease_range: None,
                 });
             }
         }
-    }
-    let font_source = match font_keys.len() {
-        0 => None,
-        1 => Some(Source::Const(font_keys.pop().unwrap().value)),
-        _ => Some(Source::Track(Track {
-            over: TrackOver::Second,
-            keys: font_keys,
-        })),
+        // Collapse trailing duplicates after same-timestamp overwrites.
+        let mut dedup_fonts: Vec<Keyframe<Option<String>>> = Vec::with_capacity(font_keys.len());
+        for k in font_keys {
+            if dedup_fonts.last().is_none_or(|prev| prev.value != k.value) {
+                dedup_fonts.push(k);
+            }
+        }
+        match dedup_fonts.len() {
+            0 => None,
+            1 => dedup_fonts[0]
+                .value
+                .clone()
+                .map(|id| Source::Const(Some(id))),
+            _ => Some(Source::Track(Track {
+                over: TrackOver::Second,
+                keys: dedup_fonts,
+            })),
+        }
+    } else {
+        None
     };
 
     let mut keys: Vec<Keyframe<String>> = Vec::new();
@@ -1611,7 +1641,7 @@ fn convert_text_events(
         Ok(())
     };
     if let Some(first) = track.events.first() {
-        push(first.start_sec - 1.0, first.start.replace("%P%", ""))?;
+        push(first.start_sec - 1.0, String::new())?;
     }
     for (i, event) in track.events.iter().enumerate() {
         let start = event.start_sec;
@@ -1685,7 +1715,7 @@ fn build_distance_control_track(
             }
             let e_u8 = u8::try_from(it.easing)
                 .ok()
-                .filter(|&k| (1..=28).contains(&k))
+                .filter(|&k| (1..=29).contains(&k))
                 .unwrap_or(1);
             Some((it.x.max(0.0), v, e_u8))
         })
@@ -2492,13 +2522,16 @@ pub fn migrate_rpe_to_pzc_with_files(
         };
 
         // Migrate `inclineEvents` (only when non-zero) and the 5 distance control curves via
-        // Member animators targeting plain notes ONLY (in RPE/PhiZone, Hold notes do not apply
-        // incline or distance controls; only `scaleOnNotes == 1` applies to both plain & Hold).
+        // Member animators: in RPE, `inclineEvents` and `pos`/`size`/`y`/`skew` controls apply to
+        // plain notes only, while `alphaControl` and `scaleOnNotes == 1` also apply to Hold notes.
         let line_plain_note_tag = format!("line_{line_idx}_plain_notes");
+        let line_hold_note_tag = format!("line_{line_idx}_hold_notes");
         let line_scale_note_tag = format!("line_{line_idx}_scale_notes");
         let mut needs_plain_note_tag = false;
+        let mut needs_hold_alpha_tag = false;
         let mut needs_scale_note_tag = false;
         let mut plain_note_anim_ops: Vec<AnimatorOpSpec> = Vec::new();
+        let mut hold_alpha_anim_ops: Vec<AnimatorOpSpec> = Vec::new();
         let mut scale_note_anim_ops: Vec<AnimatorOpSpec> = Vec::new();
 
         if let Some(incline_evs) = ext.and_then(|e| e.incline_events.as_deref())
@@ -2537,7 +2570,31 @@ pub fn migrate_rpe_to_pzc_with_files(
             plain_note_anim_ops.push(AnimatorOpSpec {
                 channel: "opacity".to_string(),
                 op: LayerOp::Multiply,
-                value: TypedProperty::Number(PNumber::Source(tr)),
+                value: TypedProperty::Number(PNumber::Source(tr.clone())),
+            });
+            // On Hold notes, RPE evaluates `alphaControl` by head distance while approaching and
+            // pins the head at distance 0 once hit (`deltaBeat <= 0`).
+            let alpha_at_zero = ctrl
+                .iter()
+                .filter_map(|c| {
+                    let v = c.alpha?;
+                    (c.x.is_finite() && v.is_finite()).then_some((c.x.max(0.0), v.clamp(0.0, 1.0)))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map_or(1.0, |(_, v)| v);
+            needs_hold_alpha_tag = true;
+            hold_alpha_anim_ops.push(AnimatorOpSpec {
+                channel: "opacity".to_string(),
+                op: LayerOp::Multiply,
+                value: TypedProperty::Number(PNumber::Layered {
+                    base: tr,
+                    layers: vec![NumberLayer {
+                        id: "hold_pin".to_string(),
+                        op: LayerOp::Replace,
+                        weight: Some(Source::Expr("if(deltaBeat <= 0, 1, 0)".to_string())),
+                        value: Source::Const(alpha_at_zero),
+                    }],
+                }),
             });
         }
         if let Some(ref ctrl) = rl.pos_control
@@ -2610,10 +2667,10 @@ pub fn migrate_rpe_to_pzc_with_files(
                     base: tr,
                     layers: vec![NumberLayer {
                         id: "mul_skew".to_string(),
-                        op: LayerOp::Multiply,
+                        op: LayerOp::Replace,
                         weight: None,
                         value: Source::Expr(
-                            "clamp((base.transform.position.x / vars.rpe_x_scale) * if(distance >= 0, 1, -1), -75, 75)"
+                            "clamp(-prev * (base.transform.position.x / vars.rpe_x_scale) * if(distance >= 0, 1, -1), -75, 75)"
                                 .to_string(),
                         ),
                     }],
@@ -2667,6 +2724,10 @@ pub fn migrate_rpe_to_pzc_with_files(
             .notes
             .as_deref()
             .is_some_and(|ns| ns.iter().any(|n| n.kind != 2));
+        let has_hold_notes = rl
+            .notes
+            .as_deref()
+            .is_some_and(|ns| ns.iter().any(|n| n.kind == 2));
         if !plain_note_anim_ops.is_empty() && has_plain_notes {
             animators.push(AnimatorSpec {
                 id: format!("line_{line_idx}_note_controls"),
@@ -2683,6 +2744,24 @@ pub fn migrate_rpe_to_pzc_with_files(
                     weight: PNumber::Source(Source::Const(1.0)),
                 }],
                 ops: plain_note_anim_ops,
+            });
+        }
+        if !hold_alpha_anim_ops.is_empty() && has_hold_notes {
+            animators.push(AnimatorSpec {
+                id: format!("line_{line_idx}_hold_alpha_controls"),
+                target: AnimatorTargetSpec {
+                    ids: None,
+                    kind: Some(NodeKindTag::Note),
+                    tag: Some(line_hold_note_tag.clone()),
+                    beats: None,
+                },
+                group_by: AnimatorGroupBy::None,
+                sample: AnimatorSample::Member,
+                selectors: vec![AnimatorSelectorSpec {
+                    op: SelectorOp::Replace,
+                    weight: PNumber::Source(Source::Const(1.0)),
+                }],
+                ops: hold_alpha_anim_ops,
             });
         }
         if !scale_note_anim_ops.is_empty() && rl.notes.as_deref().is_some_and(|ns| !ns.is_empty()) {
@@ -2787,7 +2866,10 @@ pub fn migrate_rpe_to_pzc_with_files(
         };
 
         // Anchor conversion: `[(ax - 0.5) * W, (0.5 - ay) * H]` relative to actual line/texture dims.
-        let ink_anchor = if (rl.anchor[0] - 0.5).abs() > 1e-6 || (rl.anchor[1] - 0.5).abs() > 1e-6 {
+        // Text lines use normalized `TextStyle.anchor` instead of static pixel-dimension offsets.
+        let ink_anchor = if !has_text
+            && ((rl.anchor[0] - 0.5).abs() > 1e-6 || (rl.anchor[1] - 0.5).abs() > 1e-6)
+        {
             let ax_du = (rl.anchor[0] - 0.5) * base_line_w_rpe;
             let ay_du = (0.5 - rl.anchor[1]) * base_line_h_rpe;
             let ay_prop = if is_custom_tex {
@@ -2862,7 +2944,13 @@ pub fn migrate_rpe_to_pzc_with_files(
                     size: Some(PNumber::Source(Source::Expr(
                         "50 * vars.rpe_x_scale".to_string(),
                     ))),
-                    align: Some(TextAlignSpec::Center),
+                    // RPE left-aligns multiline text inside its bounding box and positions the
+                    // box using normalized `anchor` (Y-up in RPE -> Y-down `[ax, 1 - ay]` in PZC).
+                    align: Some(TextAlignSpec::Start),
+                    anchor: Some(PVec2::Source(Vec2Source::Const([
+                        rl.anchor[0],
+                        1.0 - rl.anchor[1],
+                    ]))),
                     ..Default::default()
                 },
                 box_size: None,
@@ -2900,8 +2988,21 @@ pub fn migrate_rpe_to_pzc_with_files(
                 let progress = ext
                     .and_then(|e| e.gif_events.as_deref())
                     .and_then(|evs| {
-                        convert_float_track_to_source(
-                            evs,
+                        // Ignore RPE's auto-generated dummy placeholder events (e.g. `0..1, 10 -> 10`).
+                        let valid_evs: Vec<RawFloatEvent> = evs
+                            .iter()
+                            .filter(|ev| {
+                                !(ev.start > 1.0
+                                    && ev.end > 1.0
+                                    && (ev.start - ev.end).abs() <= 1e-6)
+                            })
+                            .cloned()
+                            .collect();
+                        if valid_evs.is_empty() {
+                            return None;
+                        }
+                        let prog_src = convert_float_track_to_source(
+                            &valid_evs,
                             &line_timeline,
                             &bpm_knots,
                             use_beat,
@@ -2910,9 +3011,109 @@ pub fn migrate_rpe_to_pzc_with_files(
                             0.0,
                             0.0,
                             true,
-                        )
-                    })
-                    .map(PNumber::Source);
+                        )?;
+                        let prog_var = format!("line_{line_idx}_gif_prog");
+                        let active_var = format!("line_{line_idx}_gif_active");
+                        vars.insert(
+                            prog_var.clone(),
+                            TypedProperty::Number(PNumber::Source(prog_src)),
+                        );
+
+                        // Build merged active-window step track so `autoProgress` drives smooth
+                        // looping outside authored `gifEvents` intervals.
+                        let active_src = if use_beat {
+                            let mut ivs: Vec<(Beat, Beat)> = valid_evs
+                                .iter()
+                                .filter_map(|ev| {
+                                    let sb = triple_to_beat(ev.start_time);
+                                    let eb = triple_to_beat(ev.end_time);
+                                    (eb > sb).then_some((sb, eb))
+                                })
+                                .collect();
+                            ivs.sort_by_key(|a| a.0);
+                            let mut merged: Vec<(Beat, Beat)> = Vec::new();
+                            for (a, b) in ivs {
+                                if let Some(last) = merged.last_mut()
+                                    && a <= last.1
+                                {
+                                    if b > last.1 {
+                                        last.1 = b;
+                                    }
+                                } else {
+                                    merged.push((a, b));
+                                }
+                            }
+                            if merged.is_empty() {
+                                Source::Const(0.0)
+                            } else {
+                                let mut akeys: Vec<Keyframe<f64>> =
+                                    Vec::with_capacity(merged.len() * 2 + 1);
+                                let lead = if merged[0].0 > Beat::ZERO {
+                                    Beat::ZERO
+                                } else {
+                                    Beat::new(merged[0].0.num - merged[0].0.den, merged[0].0.den)
+                                };
+                                push_keyframe_f64(&mut akeys, KeyAt::Beat(lead), 0.0, Ease::Step, None);
+                                for (a, b) in merged {
+                                    push_keyframe_f64(&mut akeys, KeyAt::Beat(a), 1.0, Ease::Step, None);
+                                    push_keyframe_f64(&mut akeys, KeyAt::Beat(b), 0.0, Ease::Step, None);
+                                }
+                                Source::Track(Track {
+                                    over: TrackOver::Beat,
+                                    keys: akeys,
+                                })
+                            }
+                        } else {
+                            let mut ivs: Vec<(f64, f64)> = valid_evs
+                                .iter()
+                                .filter_map(|ev| {
+                                    let sb = triple_to_beat(ev.start_time);
+                                    let eb = triple_to_beat(ev.end_time);
+                                    let t0 = line_timeline.tempo_map().beat_to_time(sb).as_secs_f64()
+                                        + origin_sec;
+                                    let t1 = line_timeline.tempo_map().beat_to_time(eb).as_secs_f64()
+                                        + origin_sec;
+                                    (t1 > t0 + 1e-9).then_some((t0, t1))
+                                })
+                                .collect();
+                            ivs.sort_by(|a, b| a.0.total_cmp(&b.0));
+                            let mut merged: Vec<(f64, f64)> = Vec::new();
+                            for (a, b) in ivs {
+                                if let Some(last) = merged.last_mut()
+                                    && a <= last.1 + 1e-9
+                                {
+                                    if b > last.1 {
+                                        last.1 = b;
+                                    }
+                                } else {
+                                    merged.push((a, b));
+                                }
+                            }
+                            if merged.is_empty() {
+                                Source::Const(0.0)
+                            } else {
+                                let mut akeys: Vec<Keyframe<f64>> =
+                                    Vec::with_capacity(merged.len() * 2 + 1);
+                                let lead = (merged[0].0 - 1.0).min(0.0);
+                                push_keyframe_f64(&mut akeys, KeyAt::Number(lead), 0.0, Ease::Step, None);
+                                for (a, b) in merged {
+                                    push_keyframe_f64(&mut akeys, KeyAt::Number(a), 1.0, Ease::Step, None);
+                                    push_keyframe_f64(&mut akeys, KeyAt::Number(b), 0.0, Ease::Step, None);
+                                }
+                                Source::Track(Track {
+                                    over: TrackOver::Second,
+                                    keys: akeys,
+                                })
+                            }
+                        };
+                        vars.insert(
+                            active_var.clone(),
+                            TypedProperty::Number(PNumber::Source(active_src)),
+                        );
+                        Some(PNumber::Source(Source::Expr(format!(
+                            "if(vars.{active_var} > 0.5, vars.{prog_var}, autoProgress)"
+                        ))))
+                    });
                 let fw = atlas.frame_w as f64;
                 let fh = atlas.frame_h as f64;
                 NodeKindSpec::Sprite {
@@ -3254,8 +3455,9 @@ pub fn migrate_rpe_to_pzc_with_files(
                 let note_tint = rn
                     .tint
                     .map(|c| PColor::Source(Source::Const(srgb255_to_linear(c, 1.0))));
-                let note_scale = if (rn.size - 1.0).abs() > 1e-6 {
-                    Some(PVec2::Source(Vec2Source::Const([rn.size, 1.0])))
+                let scale_y = if is_below { -1.0 } else { 1.0 };
+                let note_scale = if (rn.size - 1.0).abs() > 1e-6 || is_below {
+                    Some(PVec2::Source(Vec2Source::Const([rn.size, scale_y])))
                 } else {
                     None
                 };
@@ -3274,6 +3476,9 @@ pub fn migrate_rpe_to_pzc_with_files(
                 let mut tags = Vec::new();
                 if needs_plain_note_tag && note_type != NoteType::Hold {
                     tags.push(line_plain_note_tag.clone());
+                }
+                if needs_hold_alpha_tag && note_type == NoteType::Hold {
+                    tags.push(line_hold_note_tag.clone());
                 }
                 if needs_scale_note_tag {
                     tags.push(line_scale_note_tag.clone());
@@ -3957,11 +4162,7 @@ pub fn migrate_rpe_to_pzc_with_files(
         timing: TimingSpec {
             mode: TimingModeSpec::Tempo {
                 origin: OriginSpec {
-                    beat: global_timeline
-                        .tempo_map()
-                        .segments()
-                        .first()
-                        .map_or(Beat::ZERO, |s| s.start_beat),
+                    beat: Beat::ZERO,
                     audio_ns: origin_ns,
                 },
                 points: tempo_points,
@@ -5499,5 +5700,259 @@ mod tests {
         );
         let vid_idx = mig_bad.compiled.node_index["video_node_0"];
         assert_eq!(mig_bad.compiled.nodes[vid_idx].start_ns, Some(3_000_000_000));
+    }
+
+    #[test]
+    fn rpe_compat_nonzero_bpm_text_anchor_nullable_font_easings_skew_neg_hold_and_hold_alpha() {
+        use playless_draw::FramePacket;
+        use playless_mode_api::{EvalContext, GameMode, ViewportMetrics};
+        use playless_core::MusicTime;
+
+        let rpe = r#"{
+          "META": { "RPEVersion": 170, "name": "Regression", "composer": "T", "charter": "T", "level": "AT", "offset": -50, "song": "m.wav", "background": "b.png" },
+          "BPMList": [{ "startTime": [15, 0, 1], "bpm": 120.0 }],
+          "judgeLineList": [
+            {
+              "Name": "TextAndEasings",
+              "Texture": "line.png",
+              "anchor": [1.0, 1.0],
+              "bpmfactor": 0.5,
+              "eventLayers": [{
+                "moveXEvents": [
+                  { "startTime": [0, 0, 1], "endTime": [2, 0, 1], "start": 0.0, "end": 100.0, "easingType": 6, "easingLeft": 1.0, "easingRight": 0.5 },
+                  { "startTime": [2, 0, 1], "endTime": [4, 0, 1], "start": 100.0, "end": 200.0, "easingType": 29, "easingLeft": 0.0, "easingRight": 1.0 }
+                ],
+                "moveYEvents": [{ "startTime": [0, 0, 1], "endTime": [1, 0, 1], "start": 0.0, "end": 0.0, "easingType": 1 }],
+                "rotateEvents": [{ "startTime": [0, 0, 1], "endTime": [1, 0, 1], "start": 0.0, "end": 0.0, "easingType": 1 }],
+                "alphaEvents": [{ "startTime": [0, 0, 1], "endTime": [1, 0, 1], "start": 255.0, "end": 255.0, "easingType": 1 }],
+                "speedEvents": [{ "startTime": [0, 0, 1], "endTime": [1, 0, 1], "start": 10.0, "end": 10.0, "easingType": 1 }]
+              }],
+              "extended": {
+                "textEvents": [
+                  { "startTime": [4, 0, 1], "endTime": [6, 0, 1], "start": "default1", "end": "default1", "easingType": 1 },
+                  { "startTime": [6, 0, 1], "endTime": [8, 0, 1], "start": "custom", "end": "custom", "easingType": 1, "font": "MiSans.ttf" },
+                  { "startTime": [8, 0, 1], "endTime": [10, 0, 1], "start": "default2", "end": "default2", "easingType": 1 }
+                ]
+              },
+              "notes": []
+            },
+            {
+              "Name": "NegSpeedHold",
+              "Texture": "line.png",
+              "isCover": 0,
+              "eventLayers": [{
+                "moveXEvents": [{ "startTime": [0, 0, 1], "endTime": [1, 0, 1], "start": 0.0, "end": 0.0, "easingType": 1 }],
+                "moveYEvents": [{ "startTime": [0, 0, 1], "endTime": [1, 0, 1], "start": -200.0, "end": -200.0, "easingType": 1 }],
+                "rotateEvents": [{ "startTime": [0, 0, 1], "endTime": [1, 0, 1], "start": 0.0, "end": 0.0, "easingType": 1 }],
+                "alphaEvents": [{ "startTime": [0, 0, 1], "endTime": [1, 0, 1], "start": 255.0, "end": 255.0, "easingType": 1 }],
+                "speedEvents": [{ "startTime": [0, 0, 1], "endTime": [10, 0, 1], "start": -8.0, "end": -8.0, "easingType": 1 }]
+              }],
+              "notes": [
+                { "type": 2, "startTime": [4, 0, 1], "endTime": [6, 0, 1], "positionX": -200.0, "above": 1, "speed": -1.0, "alpha": 255, "size": 1.0, "visibleTime": 999999.0 },
+                { "type": 2, "startTime": [4, 0, 1], "endTime": [6, 0, 1], "positionX": 200.0, "above": 1, "speed": 0.5, "alpha": 255, "size": 1.0, "visibleTime": 999999.0 }
+              ]
+            },
+            {
+              "Name": "ControlsAndSkew",
+              "Texture": "line.png",
+              "alphaControl": [{ "x": 0.0, "alpha": 1.0, "easing": 1 }, { "x": 300.0, "alpha": 0.25, "easing": 1 }, { "x": 9999999.0, "alpha": 0.25, "easing": 1 }],
+              "posControl": [{ "x": 0.0, "pos": 1.0, "easing": 1 }, { "x": 300.0, "pos": 0.5, "easing": 1 }, { "x": 9999999.0, "pos": 0.5, "easing": 1 }],
+              "sizeControl": [{ "x": 0.0, "size": 1.0, "easing": 1 }, { "x": 300.0, "size": 0.4, "easing": 1 }, { "x": 9999999.0, "size": 0.4, "easing": 1 }],
+              "skewControl": [{ "x": 0.0, "skew": 0.0, "easing": 1 }, { "x": 400.0, "skew": 0.155, "easing": 1 }, { "x": 9999999.0, "skew": 0.155, "easing": 1 }],
+              "eventLayers": [{
+                "moveXEvents": [{ "startTime": [0, 0, 1], "endTime": [1, 0, 1], "start": 0.0, "end": 0.0, "easingType": 1 }],
+                "moveYEvents": [{ "startTime": [0, 0, 1], "endTime": [1, 0, 1], "start": -200.0, "end": -200.0, "easingType": 1 }],
+                "rotateEvents": [{ "startTime": [0, 0, 1], "endTime": [1, 0, 1], "start": 0.0, "end": 0.0, "easingType": 1 }],
+                "alphaEvents": [{ "startTime": [0, 0, 1], "endTime": [1, 0, 1], "start": 255.0, "end": 255.0, "easingType": 1 }],
+                "speedEvents": [{ "startTime": [0, 0, 1], "endTime": [10, 0, 1], "start": 5.0, "end": 5.0, "easingType": 1 }]
+              }],
+              "notes": [
+                { "type": 1, "startTime": [4, 0, 1], "endTime": [4, 0, 1], "positionX": -300.0, "above": 1, "speed": 1.0, "alpha": 255, "size": 1.0, "visibleTime": 999999.0 },
+                { "type": 2, "startTime": [4, 0, 1], "endTime": [6, 0, 1], "positionX": 300.0, "above": 1, "speed": 1.0, "alpha": 255, "size": 1.0, "visibleTime": 999999.0 }
+              ]
+            }
+          ]
+        }"#;
+
+        let mig = migrate_rpe_to_pzc(rpe, None, &RpeMigrateOptions::default()).unwrap();
+
+        // #1: origin.beat is always Beat::ZERO even when BPMList[0].startTime > 0.
+        match &mig.project.timing.mode {
+            TimingModeSpec::Tempo { origin, .. } => {
+                assert_eq!(origin.beat, Beat::ZERO);
+                assert_eq!(origin.audio_ns, -50_000_000);
+            }
+            _ => panic!("expected tempo mode"),
+        }
+        // Global beat 15 at 120 BPM with -50ms offset => 7.45s.
+        let b15_ns = mig
+            .compiled
+            .timeline
+            .resolve_beat(Beat::from_whole(15))
+            .hit_ns()
+            .unwrap();
+        assert!((b15_ns - 7_450_000_000).abs() <= 1);
+
+        // #3 & #5: Text line has no 4000x5 transform.anchor, has style.anchor = [1, 0],
+        // style.align = Start, and nullable Track font `[None, Some(font_id), None]`.
+        let text_idx = mig.compiled.node_index["line_0_ink"];
+        let text_node = &mig.project.nodes[text_idx];
+        assert!(text_node.transform.anchor.is_none());
+        match &text_node.kind {
+            NodeKindSpec::Text { style, .. } => {
+                assert_eq!(style.align, Some(TextAlignSpec::Start));
+                assert_eq!(
+                    style.anchor,
+                    Some(PVec2::Source(Vec2Source::Const([1.0, 0.0])))
+                );
+                match &style.font {
+                    Some(Source::Track(tr)) => {
+                        assert_eq!(tr.keys.len(), 3);
+                        assert_eq!(tr.keys[0].value, None);
+                        assert!(tr.keys[1].value.is_some());
+                        assert_eq!(tr.keys[2].value, None);
+                    }
+                    other => panic!("expected 3-key nullable font track, got {other:?}"),
+                }
+            }
+            other => panic!("expected Text node, got {other:?}"),
+        }
+
+        // #4: Before first textEvent (beat 4 on bpmfactor=0.5 => t=0.95s), text is empty.
+        let mode = NativePhigrosMode::from_project(
+            mig.project.clone(),
+            NativePhigrosConfig::default(),
+        )
+        .unwrap();
+        let vp = ViewportMetrics::from_physical(1350, 900);
+        let mut pkt = FramePacket::default();
+        mode.build_frame(
+            &EvalContext {
+                music_time: MusicTime::from_secs_f64(0.5),
+                viewport: vp,
+            },
+            &mut pkt,
+        );
+        let has_default1_early = pkt
+            .layers
+            .iter()
+            .flat_map(|l| &l.texts)
+            .any(|t| t.text == "default1");
+        assert!(!has_default1_early, "text must not backfill before first textEvent");
+
+        // At t = 1.2s (after first textEvent at 0.95s on bpmfactor=0.5), `default1` renders with anchor [1, 0].
+        pkt = FramePacket::default();
+        mode.build_frame(
+            &EvalContext {
+                music_time: MusicTime::from_secs_f64(1.2),
+                viewport: vp,
+            },
+            &mut pkt,
+        );
+        let td = pkt
+            .layers
+            .iter()
+            .flat_map(|l| &l.texts)
+            .find(|t| t.text == "default1")
+            .expect("default1 text should render");
+        assert_eq!(td.anchor, [1.0, 0.0]);
+
+        // #7, #8, #12: At t = 1.2833s (beat 4 is at 1.95s; dt = 0.6667s => dist = 5*120*0.6667 = 400du):
+        // - NegSpeedHold (both double-negative and single-negative) emit Hold body meshes!
+        // - ControlsAndSkew Tap (posX=-300, dist=400, skew=0.155) has skew_x ≈ +46.5° (NOT 11.6°)
+        //   matching RPE / PhiZone-player `-posX * skew` convention and emits a skewed MeshDraw!
+        // - ControlsAndSkew Hold gets alphaControl (~0.25 opacity) while keeping size=1.0, posX=+300, skew=0!
+        let check_t_ns = 1_283_333_333_i64; // 1.95s - 0.6667s => 400 du on speed=5
+        let (_, _, poses) = mig
+            .compiled
+            .eval_scene_at(
+                check_t_ns,
+                [1350.0, 900.0],
+                &crate::pzc::RuleEvalSnapshot::default(),
+            )
+            .unwrap();
+        let tap_idx = mig.compiled.node_index["n_2_0"];
+        let hold_idx = mig.compiled.node_index["n_2_1"];
+        assert!(
+            (poses[tap_idx].transform.skew_x - 46.5).abs() < 1.0,
+            "expected full skew_x ≈ +46.5 deg, got {}",
+            poses[tap_idx].transform.skew_x
+        );
+        assert!(
+            (poses[hold_idx].opacity - 0.25).abs() < 0.05,
+            "Hold should inherit alphaControl ≈ 0.25, got {}",
+            poses[hold_idx].opacity
+        );
+        assert!(
+            poses[hold_idx].transform.skew_x.abs() < 1e-6
+                && (poses[hold_idx].transform.scale[0] - 1.0).abs() < 1e-6
+                && poses[hold_idx].look_offset[0].abs() < 1e-6,
+            "Hold must skip skew/size/pos controls"
+        );
+
+        // Once Hold is held (past hit time 1.95s, at 2.2s), alphaControl pins to alpha(0) = 1.0.
+        let (_, _, held_poses) = mig
+            .compiled
+            .eval_scene_at(
+                2_200_000_000,
+                [1350.0, 900.0],
+                &crate::pzc::RuleEvalSnapshot::default(),
+            )
+            .unwrap();
+        assert!(
+            (held_poses[hold_idx].opacity - 1.0).abs() < 1e-4,
+            "Held Hold must pin alphaControl at distance 0 => 1.0, got {}",
+            held_poses[hold_idx].opacity
+        );
+
+        // Render at check_t_ns and verify both negative-speed Hold bodies AND skewed Tap emit meshes.
+        pkt = FramePacket::default();
+        mode.build_frame(
+            &EvalContext {
+                music_time: MusicTime::from_nanos(check_t_ns),
+                viewport: vp,
+            },
+            &mut pkt,
+        );
+        let mesh_count: usize = pkt.layers.iter().map(|l| l.meshes.len()).sum();
+        assert!(
+            mesh_count >= 4,
+            "expected >=4 meshes (2 neg-speed Holds + 1 Controls Hold + 1 skewed Tap), got {mesh_count}"
+        );
+
+        // #9 & #10: Verify Line 0 (bpmfactor=0.5, 240 BPM) reverse-clipped InOutSine (t=-0.05..0.45s)
+        // and Easing 29 InOutElastic (t=0.45..0.95s) match direct RPE math!
+        let rail0 = mig.compiled.node_index["line_0_rail"];
+        let (_, _, p_mid_rev) = mig
+            .compiled
+            .eval_scene_at(
+                200_000_000,
+                [1350.0, 900.0],
+                &crate::pzc::RuleEvalSnapshot::default(),
+            )
+            .unwrap();
+        // u = 0.5 on InOutSine [1.0, 0.5] => (f(0.75) - f(1.0)) / (f(0.5) - f(1.0))
+        // = (0.85355339 - 1.0) / (0.5 - 1.0) = 0.29289322 -> moveX = 29.289322
+        let expected_x = 100.0 * crate::rpe_compat::easing::eval_clipped_easing(6, 1.0, 0.5, 0.5);
+        assert!(
+            (p_mid_rev[rail0].transform.position[0] - expected_x).abs() < 0.05,
+            "reverse clipped InOutSine mismatch: got {} expected {expected_x}",
+            p_mid_rev[rail0].transform.position[0]
+        );
+        let (_, _, p_e29) = mig
+            .compiled
+            .eval_scene_at(
+                625_000_000,
+                [1350.0, 900.0],
+                &crate::pzc::RuleEvalSnapshot::default(),
+            )
+            .unwrap();
+        // u = (0.625 - 0.45) / 0.5 = 0.35 on Easing 29 (InOutElastic)
+        let expected_e29 = 100.0 + 100.0 * crate::rpe_compat::easing::eval_easing(29, 0.35);
+        assert!(
+            (p_e29[rail0].transform.position[0] - expected_e29).abs() < 0.05,
+            "easing 29 InOutElastic mismatch: got {} expected {expected_e29}",
+            p_e29[rail0].transform.position[0]
+        );
     }
 }

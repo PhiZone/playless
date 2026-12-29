@@ -523,6 +523,7 @@ impl DynamicAlphaFontAtlas {
         pos: [f32; 2],
         size_px: f32,
         align: TextHorizontalAlign,
+        anchor: [f32; 2],
         scale: [f32; 2],
         rotation: f32,
     ) -> Vec<LayoutGlyphQuad> {
@@ -542,10 +543,9 @@ impl DynamicAlphaFontAtlas {
         let primary_scaled = self.faces[0].as_scaled(PxScale::from(
             layout_scale.x * self.face_scales[0],
         ));
-        let baseline_from_center = (primary_scaled.ascent() + primary_scaled.descent()) * 0.5;
-        let line_h = (primary_scaled.ascent() - primary_scaled.descent()
-            + primary_scaled.line_gap())
-        .max(layout_scale.x);
+        let ascent = primary_scaled.ascent();
+        let descent = primary_scaled.descent();
+        let line_h = (ascent - descent + primary_scaled.line_gap()).max(layout_scale.x);
 
         let lines: Vec<&str> = text
             .split('\n')
@@ -556,18 +556,19 @@ impl DynamicAlphaFontAtlas {
             .map(|l| self.measure_single_line_width_scaled(l, layout_scale))
             .collect();
         let max_line_w = line_widths.iter().copied().fold(0.0_f32, f32::max);
-        let half_span = 0.5 * (lines.len().saturating_sub(1)) as f32;
+        let block_h = (ascent - descent) + (lines.len().saturating_sub(1)) as f32 * line_h;
+        let block_top = -anchor[1] * block_h;
+        let block_left = -anchor[0] * max_line_w;
 
         let mut out = Vec::with_capacity(text.chars().count());
         for (line_idx, (line, &line_w)) in lines.iter().zip(&line_widths).enumerate() {
-            // For centered multiline blocks, left-align lines inside the centered bounding box
-            // (matching PhiZone Player and prpr/Phi-Recorder).
-            let mut cursor_x = match align {
+            let line_offset_x = match align {
                 TextHorizontalAlign::Left => 0.0,
-                TextHorizontalAlign::Center => -max_line_w * 0.5,
-                TextHorizontalAlign::Right => -line_w,
+                TextHorizontalAlign::Center => (max_line_w - line_w) * 0.5,
+                TextHorizontalAlign::Right => max_line_w - line_w,
             };
-            let line_baseline = baseline_from_center + (line_idx as f32 - half_span) * line_h;
+            let mut cursor_x = block_left + line_offset_x;
+            let line_baseline = block_top + ascent + line_idx as f32 * line_h;
 
             let mut prev: Option<(usize, GlyphId)> = None;
             for ch in line.chars() {
@@ -657,6 +658,7 @@ mod tests {
             [100.0, 50.0],
             34.0,
             TextHorizontalAlign::Center,
+            [0.5, 0.5],
             [1.0, 1.0],
             0.0,
         );
@@ -673,6 +675,7 @@ mod tests {
             [10.3, 20.7],
             12.8,
             TextHorizontalAlign::Left,
+            [0.0, 0.5],
             [1.0, 1.0],
             0.0,
         );
@@ -701,7 +704,8 @@ mod tests {
             text,
             [200.0, 100.0],
             32.0,
-            TextHorizontalAlign::Center,
+            TextHorizontalAlign::Left,
+            [0.5, 0.5],
             [1.0, 1.0],
             0.0,
         );
@@ -730,6 +734,65 @@ mod tests {
             (0.5 * (min_x + max_x) - 200.0).abs() < 4.0,
             "overall bounding box must stay centered around pos.x=200: min={min_x} max={max_x}"
         );
+
+        // Top-right box anchor [1.0, 0.0] with left-aligned lines: hangs below pos.y and ends at pos.x.
+        let tr_quads = atlas.layout_text(
+            text,
+            [300.0, 50.0],
+            32.0,
+            TextHorizontalAlign::Left,
+            [1.0, 0.0],
+            [1.0, 1.0],
+            0.0,
+        );
+        let tr_min_y = tr_quads
+            .iter()
+            .map(|q| q.pos[1] - q.size[1] * 0.5)
+            .fold(f32::INFINITY, f32::min);
+        let tr_max_x = tr_quads
+            .iter()
+            .map(|q| q.pos[0] + q.size[0] * 0.5)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            tr_min_y >= 48.0,
+            "top-anchored text must sit below pos.y=50: min_y={tr_min_y}"
+        );
+        assert!(
+            (tr_max_x - 300.0).abs() < 4.0,
+            "right-anchored text must end near pos.x=300: max_x={tr_max_x}"
+        );
+        let tr_l0_left = tr_quads[0].pos[0] - tr_quads[0].size[0] * 0.5;
+        let tr_l1_left = tr_quads[2].pos[0] - tr_quads[2].size[0] * 0.5;
+        assert!(
+            (tr_l0_left - tr_l1_left).abs() <= 1.0,
+            "top-right anchored block with Left align must keep lines left-aligned"
+        );
+
+        // Bottom-center box anchor [0.5, 1.0] with centered lines: sits above pos.y and centers each line.
+        let bc_quads = atlas.layout_text(
+            text,
+            [200.0, 300.0],
+            32.0,
+            TextHorizontalAlign::Center,
+            [0.5, 1.0],
+            [1.0, 1.0],
+            0.0,
+        );
+        let bc_max_y = bc_quads
+            .iter()
+            .map(|q| q.pos[1] + q.size[1] * 0.5)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            bc_max_y <= 302.0,
+            "bottom-anchored text must sit above pos.y=300: max_y={bc_max_y}"
+        );
+        let bc_l0_mid = 0.5
+            * ((bc_quads[0].pos[0] - bc_quads[0].size[0] * 0.5)
+                + (bc_quads[1].pos[0] + bc_quads[1].size[0] * 0.5));
+        assert!(
+            (bc_l0_mid - 200.0).abs() < 4.0,
+            "centered short line must center around pos.x=200: mid={bc_l0_mid}"
+        );
     }
 
     fn try_load_workspace_cjk_fonts() -> bool {
@@ -754,6 +817,7 @@ mod tests {
             [100.0, 50.0],
             34.0,
             TextHorizontalAlign::Center,
+            [0.5, 0.5],
             [1.0, 1.0],
             0.0,
         );
@@ -800,6 +864,7 @@ mod tests {
                 [100.0, 100.0],
                 48.0,
                 TextHorizontalAlign::Left,
+                [0.0, 0.5],
                 [1.0, 1.0],
                 0.0,
             );
@@ -818,8 +883,8 @@ mod tests {
 
             // Check that 'A' and '望' stay within balanced optical height ratio.
             atlas.ensure_text("A望", 64.0);
-            let qa = atlas.layout_text("A", [0.0, 0.0], 64.0, TextHorizontalAlign::Left, [1.0, 1.0], 0.0)[0];
-            let qc = atlas.layout_text("望", [0.0, 0.0], 64.0, TextHorizontalAlign::Left, [1.0, 1.0], 0.0)[0];
+            let qa = atlas.layout_text("A", [0.0, 0.0], 64.0, TextHorizontalAlign::Left, [0.0, 0.5], [1.0, 1.0], 0.0)[0];
+            let qc = atlas.layout_text("望", [0.0, 0.0], 64.0, TextHorizontalAlign::Left, [0.0, 0.5], [1.0, 1.0], 0.0)[0];
             let ratio = (qc.size[1] - 2.0) / (qa.size[1] - 2.0);
             assert!(
                 (0.95..=1.18).contains(&ratio),
@@ -844,6 +909,7 @@ mod tests {
                 [1000.0, 600.0],
                 size_px,
                 TextHorizontalAlign::Center,
+                [0.5, 0.5],
                 [1.0, 1.0],
                 0.0,
             );

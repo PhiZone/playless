@@ -164,6 +164,9 @@ pub struct TextDraw {
     pub size_px: f32,
     pub color: [f32; 4],
     pub align: TextAlign,
+    /// Normalized bounding-box anchor in Y-down coordinates (`[0, 0]` = top-left,
+    /// `[0.5, 0.5]` = center, `[1, 1]` = bottom-right).
+    pub anchor: [f32; 2],
     pub font: FontId,
     pub rotation: f32,
     pub scale: [f32; 2],
@@ -172,6 +175,15 @@ pub struct TextDraw {
 }
 
 impl TextDraw {
+    #[inline]
+    pub const fn default_anchor_for_align(align: TextAlign) -> [f32; 2] {
+        match align {
+            TextAlign::Left => [0.0, 0.5],
+            TextAlign::Center => [0.5, 0.5],
+            TextAlign::Right => [1.0, 0.5],
+        }
+    }
+
     #[inline]
     pub fn new(
         pos: [f32; 2],
@@ -185,6 +197,7 @@ impl TextDraw {
             size_px,
             color,
             align,
+            anchor: Self::default_anchor_for_align(align),
             font: FontId::DEFAULT,
             rotation: 0.0,
             scale: [1.0, 1.0],

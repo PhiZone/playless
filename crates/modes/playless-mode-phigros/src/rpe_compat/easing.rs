@@ -1,6 +1,7 @@
 use core::f64::consts::{FRAC_PI_2, PI};
 
-/// Normalized easing specification supporting RPE presets `1..=28`, `[left, right]` clipping,
+/// Normalized easing specification supporting RPE presets `1..=29`, `[left, right]` clipping
+/// (including reversed `left > right` ranges canonicalized via exact preset duality),
 /// and cubic Bezier (`[x1, y1, x2, y2]`).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct EasingSpec {
@@ -23,6 +24,37 @@ impl Default for EasingSpec {
     }
 }
 
+/// Returns the exact dual RPE easing `E_dual(u) = 1 - E(1 - u)` for `kind in 1..=29`.
+///
+/// For any reversed clip `[l, r]` with `0 <= r < l <= 1`, evaluating `E` on `[l, r]` is
+/// algebraically identical to evaluating `E_dual` on `[1 - l, 1 - r]` (`0 <= 1 - l < 1 - r <= 1`).
+#[inline]
+pub const fn dual_rpe_easing(kind: u8) -> u8 {
+    match kind {
+        2 => 3,
+        3 => 2,
+        4 => 5,
+        5 => 4,
+        8 => 9,
+        9 => 8,
+        10 => 11,
+        11 => 10,
+        14 => 15,
+        15 => 14,
+        16 => 17,
+        17 => 16,
+        18 => 19,
+        19 => 18,
+        20 => 21,
+        21 => 20,
+        24 => 25,
+        25 => 24,
+        26 => 27,
+        27 => 26,
+        other => other,
+    }
+}
+
 impl EasingSpec {
     pub fn sanitized(mut self) -> Self {
         if !self.left.is_finite() {
@@ -33,7 +65,13 @@ impl EasingSpec {
         }
         self.left = self.left.clamp(0.0, 1.0);
         self.right = self.right.clamp(0.0, 1.0);
-        if self.left >= self.right {
+        if !self.bezier && self.left > self.right + 1e-12 {
+            self.kind = dual_rpe_easing(self.kind);
+            let new_l = (1.0 - self.left).clamp(0.0, 1.0);
+            let new_r = (1.0 - self.right).clamp(0.0, 1.0);
+            self.left = new_l;
+            self.right = new_r;
+        } else if self.left + 1e-12 >= self.right {
             self.left = 0.0;
             self.right = 1.0;
         }
@@ -124,6 +162,18 @@ fn raw_easing_max_deviation(kind: u8, x0: f64, x1: f64) -> f64 {
         }
         // OutBounce / InBounce / InOutBounce: exact global max |E'(x)| = 2 * 7.5625 / 2.75 = 5.5.
         26..=28 => 5.5 * half,
+        // InOutElastic on (0, 1): |E'(x)| <= 0.5 * 2^(-20*|x - 0.5|) * hypot(20*ln2, 80*pi/9).
+        29 => {
+            let amp = 0.5 * (20.0 * core::f64::consts::LN_2).hypot(80.0 * PI / 9.0);
+            let env = if x1 <= 0.5 {
+                2.0_f64.powf(20.0 * x1 - 10.0)
+            } else if x0 >= 0.5 {
+                2.0_f64.powf(-20.0 * x0 + 10.0)
+            } else {
+                1.0
+            };
+            env * amp * half
+        }
         _ => half,
     }
 }
@@ -202,7 +252,7 @@ fn bezier_max_deviation(points: [f64; 4], u0: f64, u1: f64) -> f64 {
     (y_max - y_min).max(0.0)
 }
 
-/// Evaluates RPE easing `1..=28` (or `0`/unknown as Linear) at `x in [0.0, 1.0]`.
+/// Evaluates RPE easing `1..=29` (or `0`/unknown as Linear) at `x in [0.0, 1.0]`.
 pub fn eval_easing(kind: u8, x: f64) -> f64 {
     let x = x.clamp(0.0, 1.0);
     match kind {
@@ -323,6 +373,21 @@ pub fn eval_easing(kind: u8, x: f64) -> f64 {
                 (1.0 - out_bounce(1.0 - 2.0 * x)) * 0.5
             } else {
                 (1.0 + out_bounce(2.0 * x - 1.0)) * 0.5
+            }
+        }
+        29 => {
+            // InOutElastic
+            if x <= 0.0 {
+                0.0
+            } else if x >= 1.0 {
+                1.0
+            } else {
+                let c5 = 2.0 * PI / 4.5;
+                if x < 0.5 {
+                    -(2.0_f64.powf(20.0 * x - 10.0) * ((20.0 * x - 11.125) * c5).sin()) * 0.5
+                } else {
+                    (2.0_f64.powf(-20.0 * x + 10.0) * ((20.0 * x - 11.125) * c5).sin()) * 0.5 + 1.0
+                }
             }
         }
         _ => x,
@@ -484,6 +549,28 @@ pub fn eval_easing_integral(kind: u8, x: f64) -> f64 {
                 0.5 * x + (out_bounce_integral(2.0 * x - 1.0) - i1) * 0.25
             }
         }
+        29 => {
+            // Exact InOutElastic antiderivative matching `eval_easing(29, t)`.
+            let k = 20.0 * core::f64::consts::LN_2;
+            let a = 80.0 * PI / 9.0;
+            let b = -44.5 * PI / 9.0;
+            let denom = a * a + k * k;
+            let c_lo = -0.5 * 2.0_f64.powi(-10);
+            let g1 = |t: f64| -> f64 {
+                let phase = a * t + b;
+                c_lo * (k * t).exp() * (k * phase.sin() - a * phase.cos()) / denom
+            };
+            if x <= 0.5 {
+                g1(x) - g1(0.0)
+            } else {
+                let i_half = g1(0.5) - g1(0.0);
+                let g2 = |t: f64| -> f64 {
+                    let phase = a * t + b;
+                    t + 0.5 * (-k * (t - 0.5)).exp() * (-k * phase.sin() - a * phase.cos()) / denom
+                };
+                i_half + g2(x) - g2(0.5)
+            }
+        }
         _ => 0.5 * x * x,
     }
 }
@@ -522,24 +609,33 @@ fn out_bounce_integral(x: f64) -> f64 {
     }
 }
 
-/// Evaluates `[left, right]` sub-range clipped easing while preserving Back/Elastic overshoot.
+/// Evaluates `[left, right]` sub-range clipped easing (including reversed `left > right`)
+/// while preserving Back/Elastic overshoot.
 pub fn eval_clipped_easing(kind: u8, left: f64, right: f64, x: f64) -> f64 {
     let u = x.clamp(0.0, 1.0);
     if kind <= 1 {
         return u;
     }
-    let l = left.clamp(0.0, 1.0);
-    let r = right.clamp(0.0, 1.0);
-    if l >= r || (l <= 1e-12 && r >= 1.0 - 1e-12) {
-        return eval_easing(kind, u);
+    let mut k = kind;
+    let mut l = left.clamp(0.0, 1.0);
+    let mut r = right.clamp(0.0, 1.0);
+    if l > r + 1e-12 {
+        k = dual_rpe_easing(k);
+        let new_l = (1.0 - l).clamp(0.0, 1.0);
+        let new_r = (1.0 - r).clamp(0.0, 1.0);
+        l = new_l;
+        r = new_r;
     }
-    let fl = eval_easing(kind, l);
-    let fr = eval_easing(kind, r);
+    if l + 1e-12 >= r || (l <= 1e-12 && r >= 1.0 - 1e-12) {
+        return eval_easing(k, u);
+    }
+    let fl = eval_easing(k, l);
+    let fr = eval_easing(k, r);
     let denom = fr - fl;
     if !denom.is_finite() || denom.abs() < 1e-12 {
         return u;
     }
-    let mapped = (eval_easing(kind, l + (r - l) * u) - fl) / denom;
+    let mapped = (eval_easing(k, l + (r - l) * u) - fl) / denom;
     if !mapped.is_finite() {
         return u;
     }
@@ -558,20 +654,28 @@ pub fn eval_clipped_integral(kind: u8, left: f64, right: f64, u: f64) -> f64 {
     if kind <= 1 {
         return 0.5 * u * u;
     }
-    let l = left.clamp(0.0, 1.0);
-    let r = right.clamp(0.0, 1.0);
-    if l >= r || (l <= 1e-12 && r >= 1.0 - 1e-12) {
-        return eval_easing_integral(kind, u);
+    let mut k = kind;
+    let mut l = left.clamp(0.0, 1.0);
+    let mut r = right.clamp(0.0, 1.0);
+    if l > r + 1e-12 {
+        k = dual_rpe_easing(k);
+        let new_l = (1.0 - l).clamp(0.0, 1.0);
+        let new_r = (1.0 - r).clamp(0.0, 1.0);
+        l = new_l;
+        r = new_r;
+    }
+    if l + 1e-12 >= r || (l <= 1e-12 && r >= 1.0 - 1e-12) {
+        return eval_easing_integral(k, u);
     }
     let span = r - l;
-    let fl = eval_easing(kind, l);
-    let fr = eval_easing(kind, r);
+    let fl = eval_easing(k, l);
+    let fr = eval_easing(k, r);
     let denom = span * (fr - fl);
     if !denom.is_finite() || denom.abs() < 1e-15 {
         return 0.5 * u * u;
     }
-    let p_x = eval_easing_integral(kind, l + span * u);
-    let p_l = eval_easing_integral(kind, l);
+    let p_x = eval_easing_integral(k, l + span * u);
+    let p_l = eval_easing_integral(k, l);
     let out = (p_x - p_l - fl * (span * u)) / denom;
     if out.is_finite() { out } else { 0.5 * u * u }
 }
@@ -733,15 +837,17 @@ mod tests {
         let subintervals = [(0.0, 0.15), (0.0, 1.0), (0.2, 0.5), (0.45, 0.55), (0.7, 1.0)];
         let samples = 64usize;
 
-        for kind in 1..=28 {
-            for &(left, right) in &[(0.0, 1.0), (0.15, 0.85), (0.0, 0.6)] {
+        for kind in 1..=29 {
+            for &(left, right) in &[(0.0, 1.0), (0.15, 0.85), (0.0, 0.6), (1.0, 0.5)] {
                 let spec = EasingSpec {
                     kind,
                     left,
                     right,
                     bezier: false,
                     bezier_points: [0.0, 0.0, 1.0, 1.0],
-                };
+                }
+                .sanitized();
+                assert!(spec.left < spec.right);
                 for &(u0, u1) in &subintervals {
                     let bound = spec.max_deviation_bound(u0, u1);
                     let mid = 0.5 * (u0 + u1);
@@ -757,6 +863,49 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+
+        // Verify exact reversed-range duality and easing 29 analytical antiderivative.
+        for kind in 2..=29 {
+            let (l, r) = (0.95, 0.35);
+            let fl = eval_easing(kind, l);
+            let fr = eval_easing(kind, r);
+            if (fr - fl).abs() < 1e-6 {
+                continue;
+            }
+            let spec = EasingSpec {
+                kind,
+                left: l,
+                right: r,
+                bezier: false,
+                bezier_points: [0.0, 0.0, 1.0, 1.0],
+            }
+            .sanitized();
+            for i in 0..=20 {
+                let u = i as f64 / 20.0;
+                let direct = (eval_easing(kind, l + (r - l) * u) - fl) / (fr - fl);
+                let via_dual = spec.evaluate(u);
+                assert!(
+                    (direct - via_dual).abs() < 1e-11,
+                    "reversed clip mismatch for kind={kind} u={u}: direct={direct} dual={via_dual}"
+                );
+            }
+        }
+        // Numerical quadrature check for easing 29 (InOutElastic) antiderivative.
+        let n = 4000usize;
+        let mut num_int = 0.0;
+        let dx = 1.0 / n as f64;
+        for i in 0..n {
+            let x = (i as f64 + 0.5) * dx;
+            num_int += eval_easing(29, x) * dx;
+            if i == n / 4 || i == n / 2 || i == (3 * n) / 4 || i + 1 == n {
+                let end_x = (i + 1) as f64 * dx;
+                let ana = eval_easing_integral(29, end_x);
+                assert!(
+                    (ana - num_int).abs() < 1e-4,
+                    "easing 29 integral mismatch at x={end_x}: ana={ana} num={num_int}"
+                );
             }
         }
 

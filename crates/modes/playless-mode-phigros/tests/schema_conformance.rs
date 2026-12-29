@@ -76,12 +76,19 @@ fn rpe_migrated_pzc_chart_conforms_to_phigros_schema() {
                 "bpmfactor": 1.0,
                 "eventLayers": [{
                     "alphaEvents": [{ "easingType": 1, "end": 255, "endTime": [8, 0, 1], "start": 255, "startTime": [0, 0, 1] }],
-                    "moveXEvents": [{ "easingType": 1, "end": 0.0, "endTime": [8, 0, 1], "start": 0.0, "startTime": [0, 0, 1] }],
+                    "moveXEvents": [{ "easingType": 6, "easingLeft": 1.0, "easingRight": 0.5, "end": 100.0, "endTime": [4, 0, 1], "start": 0.0, "startTime": [0, 0, 1] }, { "easingType": 29, "end": 0.0, "endTime": [8, 0, 1], "start": 100.0, "startTime": [4, 0, 1] }],
                     "moveYEvents": [{ "easingType": 1, "end": -300.0, "endTime": [8, 0, 1], "start": -300.0, "startTime": [0, 0, 1] }],
                     "rotateEvents": [{ "easingType": 1, "end": 0.0, "endTime": [8, 0, 1], "start": 0.0, "startTime": [0, 0, 1] }],
                     "speedEvents": [{ "easingType": 1, "end": 10.0, "endTime": [8, 0, 1], "start": 10.0, "startTime": [0, 0, 1] }]
                 }],
-                "extended": {},
+                "anchor": [1.0, 1.0],
+                "extended": {
+                    "textEvents": [
+                        { "easingType": 1, "end": "a", "endTime": [2, 0, 1], "start": "a", "startTime": [1, 0, 1] },
+                        { "easingType": 1, "end": "b", "endTime": [4, 0, 1], "font": "Custom.ttf", "start": "b", "startTime": [2, 0, 1] },
+                        { "easingType": 1, "end": "c", "endTime": [6, 0, 1], "start": "c", "startTime": [4, 0, 1] }
+                    ]
+                },
                 "father": -1,
                 "isCover": 1,
                 "notes": [

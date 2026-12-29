@@ -2242,6 +2242,7 @@ impl FrameRenderer {
                     run.pos,
                     eff_size,
                     align,
+                    run.anchor,
                     scale,
                     run.rotation,
                 );

@@ -21,7 +21,7 @@ use crate::pzc::{HudSlot, NoteType};
 use crate::pzc::channel::{CompiledSource, TrackSampleCtx, eval_discrete_track};
 use crate::pzc::compiler::{
     CompiledEffect, CompiledMask, CompiledNodeKind, CompiledProject, CompiledTypedProperty,
-    EvaluatedNodePose, ProjectEvalEnv, eval_asset_source, eval_text_source,
+    EvaluatedNodePose, ProjectEvalEnv, eval_nullable_asset_source, eval_text_source,
 };
 use crate::pzc::geometry::{
     EvalPath, EvalRegion, EvalShape, EvalShapeKind, Mat2D, StageLayout,
@@ -557,24 +557,38 @@ pub fn build_phigros_frame(
                     continue;
                 }
                 let (font_id, font_metrics) = match &style.font {
-                    Some(cf) => {
-                        let aid = eval_asset_source(cf, &tctx, &env)?;
-                        let fid = opts
-                            .assets
-                            .fonts
-                            .get(&aid)
-                            .copied()
-                            .unwrap_or(FontId::DEFAULT);
-                        let fm = opts
-                            .assets
-                            .font_metrics
-                            .get(&aid)
-                            .unwrap_or_else(|| default_font_metrics());
-                        (fid, fm)
-                    }
+                    Some(cf) => match eval_nullable_asset_source(cf, &tctx, &env)? {
+                        Some(aid) => {
+                            let fid = opts
+                                .assets
+                                .fonts
+                                .get(&aid)
+                                .copied()
+                                .unwrap_or(FontId::DEFAULT);
+                            let fm = opts
+                                .assets
+                                .font_metrics
+                                .get(&aid)
+                                .unwrap_or_else(|| default_font_metrics());
+                            (fid, fm)
+                        }
+                        None => (FontId::DEFAULT, default_font_metrics()),
+                    },
                     None => (FontId::DEFAULT, default_font_metrics()),
                 };
                 let align = style.align.unwrap_or(TextAlignSpec::Start);
+                let draw_align = match align {
+                    TextAlignSpec::Start | TextAlignSpec::Justify => TextAlign::Left,
+                    TextAlignSpec::Center => TextAlign::Center,
+                    TextAlignSpec::End => TextAlign::Right,
+                };
+                let text_anchor = match &style.anchor {
+                    Some(a) => {
+                        let v = a.eval(&tctx, &env)?;
+                        [v[0] as f32, v[1] as f32]
+                    }
+                    None => TextDraw::default_anchor_for_align(draw_align),
+                };
                 let has_cluster_anims = compiled.animators.iter().any(|a| {
                     a.sample == AnimatorSample::Cluster
                         && a.members.iter().any(|&(mi, _)| mi == idx)
@@ -643,6 +657,7 @@ pub fn build_phigros_frame(
                         idx,
                         &text_str,
                         align,
+                        text_anchor,
                         size_du,
                         tracking_du,
                         font_id,
@@ -670,12 +685,7 @@ pub fn build_phigros_frame(
                         }
                         None => None,
                     };
-                    let pos_px = stage.stage_to_px(pose.world_pivot);
-                    let draw_align = match align {
-                        TextAlignSpec::Start | TextAlignSpec::Justify => TextAlign::Left,
-                        TextAlignSpec::Center => TextAlign::Center,
-                        TextAlignSpec::End => TextAlign::Right,
-                    };
+                    let pos_px = stage.stage_to_px(pose.world.transform_point([0.0, 0.0]));
                     let sx = pose.transform.scale[0] as f32;
                     let sy = pose.transform.scale[1] as f32;
                     let abs_sy = sy.abs();
@@ -700,6 +710,7 @@ pub fn build_phigros_frame(
                             size_px: raster_px,
                             color: eff_col.to_srgb_f32(),
                             align: draw_align,
+                            anchor: text_anchor,
                             font: font_id,
                             rotation: pose.world_rotation.to_radians() as f32,
                             scale: eff_scale,
@@ -832,9 +843,9 @@ pub fn build_phigros_frame(
                     Some(o) => o.eval(&tctx, &env)?,
                     None => 0.0,
                 };
-                let approaching_below = mult < 0.0;
                 let sx = pose.transform.scale[0] * look_scale[0];
                 let sy = pose.transform.scale[1] * look_scale[1];
+                let flipped_y = sy < 0.0;
 
                 if note_kind == NoteType::Hold {
                     let scroll = compiled.scroll_for(note_info.scroll_id.as_deref());
@@ -863,9 +874,16 @@ pub fn build_phigros_frame(
                             continue;
                         }
                     }
-                    let dir_sign = if approaching_below { -1.0_f64 } else { 1.0_f64 };
-                    let signed_len = (tail_dist - head_dist) * dir_sign;
-                    let body_len_du = signed_len.max(0.0);
+                    let span = tail_dist - head_dist;
+                    let body_len_du = span.abs();
+                    let geom_dir = if span.abs() > 1e-6 {
+                        span.signum()
+                    } else if flipped_y {
+                        -1.0_f64
+                    } else {
+                        1.0_f64
+                    };
+                    let cap_flipped = geom_dir < 0.0;
 
                     let (head_tex, body_tex, tail_tex, head_dims, body_dims, tail_dims) = if is_hl {
                         (
@@ -896,7 +914,7 @@ pub fn build_phigros_frame(
                     let tail_h_du = tail_h_px as f64 / stage.px_per_du.max(1e-6);
                     let rot_rad = (pose.world_rotation + look_rot).to_radians() as f32;
                     let col_f32 = eff_col.to_srgb_f32();
-                    let note_uv = if approaching_below {
+                    let note_uv = if cap_flipped {
                         [0.0, 1.0, 1.0, 0.0]
                     } else {
                         [0.0, 0.0, 1.0, 1.0]
@@ -913,12 +931,12 @@ pub fn build_phigros_frame(
                             while rem > 0.01 {
                                 let seg_h = rem.min(tile_h_du);
                                 let frac = (seg_h / tile_h_du).clamp(0.0, 1.0) as f32;
-                                let seg_uv = if approaching_below {
+                                let seg_uv = if cap_flipped {
                                     [0.0, 1.0, 1.0, 1.0 - frac]
                                 } else {
                                     [0.0, 1.0 - frac, 1.0, 1.0]
                                 };
-                                let mid_d = cursor_d + dir_sign * seg_h * 0.5;
+                                let mid_d = cursor_d + geom_dir * seg_h * 0.5;
                                 let mid_st = pose
                                     .landing
                                     .transform_point([look_off[0], look_off[1] - mid_d]);
@@ -941,7 +959,7 @@ pub fn build_phigros_frame(
                                     );
                                     stats.quad_count += 1;
                                 }
-                                cursor_d += dir_sign * seg_h;
+                                cursor_d += geom_dir * seg_h;
                                 rem -= seg_h;
                             }
                         } else {
@@ -1020,36 +1038,34 @@ pub fn build_phigros_frame(
 
                     // Tail & Head caps (matching Phigros compact vs non-compact placement).
                     let hold_opts = opts.skin.hold_options;
-                    if signed_len >= 0.0 {
-                        let tail_center_d = if hold_opts.compact {
-                            tail_dist
-                        } else {
-                            tail_dist + dir_sign * tail_h_du * 0.5
-                        };
-                        let tail_st = pose
-                            .landing
-                            .transform_point([look_off[0], look_off[1] - tail_center_d]);
-                        let tpx = stage.stage_to_px(tail_st);
-                        out.push_quad(
-                            LAYER_STAGE,
-                            note_sort,
-                            QuadDraw::textured(
-                                tail_tex,
-                                [tpx[0] as f32, tpx[1] as f32],
-                                [tail_w_px, tail_h_px],
-                                rot_rad,
-                                note_uv,
-                                col_f32,
-                                BlendMode::Alpha,
-                            ),
-                        );
-                        stats.quad_count += 1;
-                    }
+                    let tail_center_d = if hold_opts.compact {
+                        tail_dist
+                    } else {
+                        tail_dist + geom_dir * tail_h_du * 0.5
+                    };
+                    let tail_st = pose
+                        .landing
+                        .transform_point([look_off[0], look_off[1] - tail_center_d]);
+                    let tpx = stage.stage_to_px(tail_st);
+                    out.push_quad(
+                        LAYER_STAGE,
+                        note_sort,
+                        QuadDraw::textured(
+                            tail_tex,
+                            [tpx[0] as f32, tpx[1] as f32],
+                            [tail_w_px, tail_h_px],
+                            rot_rad,
+                            note_uv,
+                            col_f32,
+                            BlendMode::Alpha,
+                        ),
+                    );
+                    stats.quad_count += 1;
                     if music_time_ns < note_info.at_ns || hold_opts.keep_head {
                         let head_center_d = if hold_opts.compact {
                             head_dist
                         } else {
-                            head_dist - dir_sign * head_h_du * 0.5
+                            head_dist - geom_dir * head_h_du * 0.5
                         };
                         let head_st = pose
                             .landing
@@ -1117,25 +1133,63 @@ pub fn build_phigros_frame(
                         .transform_point([look_off[0], look_off[1] - pose.note_distance]);
                     let px = stage.stage_to_px(note_stage);
                     let rot_rad = (pose.world_rotation + look_rot).to_radians() as f32;
-                    let note_uv = if approaching_below {
+                    let note_uv = if flipped_y {
                         [0.0, 1.0, 1.0, 0.0]
                     } else {
                         [0.0, 0.0, 1.0, 1.0]
                     };
-                    out.push_quad(
-                        LAYER_STAGE,
-                        note_sort,
-                        QuadDraw::textured(
-                            tex,
-                            [px[0] as f32, px[1] as f32],
-                            [w_px, h_px],
-                            rot_rad,
-                            note_uv,
-                            eff_col.to_srgb_f32(),
-                            BlendMode::Alpha,
-                        ),
-                    );
-                    stats.quad_count += 1;
+                    let col_f32 = eff_col.to_srgb_f32();
+                    let skew_deg = pose.transform.skew_x.clamp(-85.0, 85.0);
+                    if skew_deg.abs() > 1e-4 {
+                        let shear = skew_deg.to_radians().tan() as f32;
+                        let hw = w_px * 0.5;
+                        let hh = h_px * 0.5;
+                        let (sin_r, cos_r) = rot_rad.sin_cos();
+                        let local_corners = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)];
+                        let uvs = [
+                            [note_uv[0], note_uv[1]],
+                            [note_uv[2], note_uv[1]],
+                            [note_uv[2], note_uv[3]],
+                            [note_uv[0], note_uv[3]],
+                        ];
+                        let mut verts = Vec::with_capacity(4);
+                        for ((lx, ly), uv) in local_corners.into_iter().zip(uvs) {
+                            let sx_l = lx + ly * shear;
+                            let rx = sx_l * cos_r - ly * sin_r;
+                            let ry = sx_l * sin_r + ly * cos_r;
+                            verts.push(MeshVertex {
+                                pos: [px[0] as f32 + rx, px[1] as f32 + ry],
+                                uv,
+                                color: col_f32,
+                            });
+                        }
+                        out.push_mesh(
+                            LAYER_STAGE,
+                            note_sort,
+                            MeshDraw {
+                                texture: tex,
+                                blend: BlendMode::Alpha,
+                                vertices: verts,
+                                indices: vec![0, 1, 2, 0, 2, 3],
+                            },
+                        );
+                        stats.mesh_count += 1;
+                    } else {
+                        out.push_quad(
+                            LAYER_STAGE,
+                            note_sort,
+                            QuadDraw::textured(
+                                tex,
+                                [px[0] as f32, px[1] as f32],
+                                [w_px, h_px],
+                                rot_rad,
+                                note_uv,
+                                col_f32,
+                                BlendMode::Alpha,
+                            ),
+                        );
+                        stats.quad_count += 1;
+                    }
                 }
             }
             (NodeKindSpec::Hud { .. }, CompiledNodeKind::Hud { .. }) => {
@@ -2723,6 +2777,7 @@ fn emit_path_text(
                 size_px: (c_size_du * stage.px_per_du) as f32,
                 color: c_col.to_srgb_f32(),
                 align: TextAlign::Center,
+                anchor: [0.5, 0.5],
                 font: font_id,
                 rotation: (world_rot_rad + local_rot + c_rot.to_radians()) as f32,
                 scale: [c_scale[0] as f32, c_scale[1] as f32],
@@ -2740,7 +2795,8 @@ fn emit_cluster_text(
     compiled: &CompiledProject,
     node_idx: usize,
     text: &str,
-    align: TextAlignSpec,
+    _align: TextAlignSpec,
+    anchor: [f32; 2],
     size_du: f64,
     tracking_du: f64,
     font_id: FontId,
@@ -2762,11 +2818,8 @@ fn emit_cluster_text(
 ) -> Result<(), String> {
     let advances = font_metrics.measure_char_advances(text, size_du as f32, tracking_du as f32);
     let total_w: f64 = advances.iter().map(|&a| a as f64).sum();
-    let start_x = match align {
-        TextAlignSpec::Start | TextAlignSpec::Justify => 0.0,
-        TextAlignSpec::Center => -0.5 * total_w,
-        TextAlignSpec::End => -total_w,
-    };
+    let start_x = -(anchor[0] as f64) * total_w;
+    let base_y = (0.5 - anchor[1] as f64) * size_du;
     let chars: Vec<char> = text.chars().collect();
     let total = chars.len();
     let mut cursor = start_x;
@@ -2795,7 +2848,7 @@ fn emit_cluster_text(
         if c_col.a <= 1e-4 {
             continue;
         }
-        let px = stage.stage_to_px(pose.world.transform_point([cx + c_off[0], c_off[1]]));
+        let px = stage.stage_to_px(pose.world.transform_point([cx + c_off[0], base_y + c_off[1]]));
         out.push_text(
             LAYER_STAGE,
             sort_key,
@@ -2804,6 +2857,7 @@ fn emit_cluster_text(
                 size_px: (c_size_du * stage.px_per_du) as f32,
                 color: c_col.to_srgb_f32(),
                 align: TextAlign::Center,
+                anchor: [0.5, 0.5],
                 font: font_id,
                 rotation: (world_rot + c_rot.to_radians()) as f32,
                 scale: [
@@ -3324,6 +3378,7 @@ fn emit_native_hud(
                 size_px: score_sz,
                 color: col,
                 align: TextAlign::Right,
+                anchor: TextDraw::default_anchor_for_align(TextAlign::Right),
                 font: FontId::DEFAULT,
                 rotation: rot,
                 scale,
@@ -3381,6 +3436,7 @@ fn emit_native_hud(
                     size_px: sub_sz,
                     color: col,
                     align: TextAlign::Right,
+                    anchor: TextDraw::default_anchor_for_align(TextAlign::Right),
                     font: FontId::DEFAULT,
                     rotation: rot,
                     scale,
@@ -3408,6 +3464,7 @@ fn emit_native_hud(
                     size_px: 73.5 * ui_scale,
                     color: col,
                     align: TextAlign::Center,
+                    anchor: TextDraw::default_anchor_for_align(TextAlign::Center),
                     font: FontId::DEFAULT,
                     rotation: rot,
                     scale,
@@ -3431,6 +3488,7 @@ fn emit_native_hud(
                     size_px: 26.5 * ui_scale,
                     color: col,
                     align: TextAlign::Center,
+                    anchor: TextDraw::default_anchor_for_align(TextAlign::Center),
                     font: FontId::DEFAULT,
                     rotation: rot,
                     scale,
@@ -3461,6 +3519,7 @@ fn emit_native_hud(
                 size_px: meta_sz,
                 color: col,
                 align: TextAlign::Left,
+                anchor: TextDraw::default_anchor_for_align(TextAlign::Left),
                 font: FontId::DEFAULT,
                 rotation: rot,
                 scale,
@@ -3488,6 +3547,7 @@ fn emit_native_hud(
                 size_px: meta_sz,
                 color: col,
                 align: TextAlign::Right,
+                anchor: TextDraw::default_anchor_for_align(TextAlign::Right),
                 font: FontId::DEFAULT,
                 rotation: rot,
                 scale,

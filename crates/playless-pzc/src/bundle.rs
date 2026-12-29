@@ -471,11 +471,25 @@ pub fn analyze_chart_capabilities_and_budgets(
                 {
                     caps.insert("rich-text");
                 }
-                if let Some(Source::Const(fid)) = &style.font {
-                    referenced_assets.insert(fid.as_str());
-                }
-                for fb in &style.fallback {
-                    referenced_assets.insert(fb.as_str());
+                for s in std::iter::once(style).chain(runs.iter().map(|r| &r.style)) {
+                    if let Some(font) = &s.font {
+                        match font {
+                            Source::Const(Some(fid)) => {
+                                referenced_assets.insert(fid.as_str());
+                            }
+                            Source::Track(tr) => {
+                                for k in &tr.keys {
+                                    if let Some(fid) = &k.value {
+                                        referenced_assets.insert(fid.as_str());
+                                    }
+                                }
+                            }
+                            Source::Const(None) | Source::Expr(_) => {}
+                        }
+                    }
+                    for fb in &s.fallback {
+                        referenced_assets.insert(fb.as_str());
+                    }
                 }
             }
             NodeKindSpec::Note {
@@ -494,8 +508,16 @@ pub fn analyze_chart_capabilities_and_budgets(
                 }
                 if let Some(snd) = &feedback.sound {
                     caps.insert("custom-hitsounds");
-                    if let Source::Const(aid) = snd {
-                        referenced_assets.insert(aid.as_str());
+                    match snd {
+                        Source::Const(aid) => {
+                            referenced_assets.insert(aid.as_str());
+                        }
+                        Source::Track(tr) => {
+                            for k in &tr.keys {
+                                referenced_assets.insert(k.value.as_str());
+                            }
+                        }
+                        Source::Expr(_) => {}
                     }
                 }
             }

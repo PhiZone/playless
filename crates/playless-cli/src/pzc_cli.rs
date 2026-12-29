@@ -284,14 +284,15 @@ fn load_pzc_bundle(
     path: &Path,
     chart_id: Option<&str>,
     require_assets: bool,
+    include_audio: bool,
 ) -> Result<PzcBundle, String> {
     if let Ok(DetectedFormat::Other) = PzcBundle::detect_path(path) {
-        let rpe = playless_mode_phigros::rpe_compat::RpeBundle::from_path(
-            path,
-            None,
-            &playless_mode_phigros::rpe_compat::BundleLoadOptions::default(),
-        )
-        .map_err(|e| format!("failed to load RPE chart `{}`: {}", path.display(), e.0))?;
+        let load_opts = playless_mode_phigros::rpe_compat::BundleLoadOptions {
+            include_audio,
+            ..Default::default()
+        };
+        let rpe = playless_mode_phigros::rpe_compat::RpeBundle::from_path(path, None, &load_opts)
+            .map_err(|e| format!("failed to load RPE chart `{}`: {}", path.display(), e.0))?;
         let (bundle, _mig) = playless_mode_phigros::rpe_compat::migrate_rpe_bundle_to_pzc_bundle(
             &rpe,
             &playless_mode_phigros::rpe_compat::RpeMigrateOptions::default(),
@@ -481,7 +482,7 @@ pub fn cmd_pack(args: &[String]) -> Result<(), String> {
 
     let chart_path = chart.ok_or_else(|| "pack requires --chart <in.pzc.json>".to_string())?;
     let out_path = out.ok_or_else(|| "pack requires --out <out.pzp>".to_string())?;
-    let mut bundle = load_pzc_bundle(&chart_path, None, true)?;
+    let mut bundle = load_pzc_bundle(&chart_path, None, true, true)?;
     let mut files = bundle.files.clone();
 
     if let Some(max_dim) = max_texture_dim {
@@ -645,7 +646,7 @@ pub fn cmd_check_chart(args: &[String]) -> Result<(), String> {
                         .map_err(|e| format!("`.pzp` integrity check failed: {e}"))?;
                 }
             }
-            let bundle = load_pzc_bundle(&path, chart_id.as_deref(), require_assets)?;
+            let bundle = load_pzc_bundle(&path, chart_id.as_deref(), require_assets, require_assets)?;
             let compiled = CompiledProject::compile(bundle.project.clone())
                 .map_err(|d| format!("semantic compile failed: {d}"))?;
             let (capabilities, budgets) =
@@ -788,7 +789,7 @@ pub fn cmd_render_chart(args: &[String]) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|e| format!("failed to create output dir: {e}"))?;
     }
 
-    let bundle = load_pzc_bundle(&chart_path, chart_id.as_deref(), false)?;
+    let bundle = load_pzc_bundle(&chart_path, chart_id.as_deref(), false, false)?;
     let pack = load_respack(respack.as_deref())?;
     let mut renderer = HeadlessRenderer::new()?;
     {
@@ -937,7 +938,7 @@ pub fn cmd_export_chart_video(args: &[String]) -> Result<(), String> {
 
     let chart_path = chart.ok_or_else(|| "--chart <path> is required".to_string())?;
     let out_path = out.ok_or_else(|| "--out <path.mp4> is required".to_string())?;
-    let bundle = load_pzc_bundle(&chart_path, chart_id.as_deref(), false)?;
+    let bundle = load_pzc_bundle(&chart_path, chart_id.as_deref(), false, true)?;
     let pack = load_respack(respack.as_deref())?;
     let mut renderer = HeadlessRenderer::new()?;
     {
@@ -1137,8 +1138,8 @@ impl ApplicationHandler for PlayChartApp {
         let mut gpu = WindowGpu::new(window).expect("init window gpu");
         let pack = load_respack(self.respack.as_deref()).expect("load respack");
         let _ = apply_pack_to_sink(&pack, &mut gpu);
-        let bundle =
-            load_pzc_bundle(&self.chart, self.chart_id.as_deref(), false).expect("load pzc bundle");
+        let bundle = load_pzc_bundle(&self.chart, self.chart_id.as_deref(), false, true)
+            .expect("load pzc bundle");
         let mut cfg = PhigrosConfig {
             autoplay: self.autoplay,
             challenge_mode: self.challenge,
@@ -1398,7 +1399,7 @@ pub fn cmd_play_chart(args: &[String]) -> Result<(), String> {
 
     let chart_path = chart.ok_or_else(|| "--chart <path> is required".to_string())?;
     if headless {
-        let bundle = load_pzc_bundle(&chart_path, chart_id.as_deref(), false)?;
+        let bundle = load_pzc_bundle(&chart_path, chart_id.as_deref(), false, true)?;
         let mut cfg = PhigrosConfig {
             autoplay: autoplay && replay.is_none(),
             challenge_mode: challenge,

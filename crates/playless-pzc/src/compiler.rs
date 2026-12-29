@@ -446,12 +446,13 @@ pub struct CompiledPathLayout {
 
 #[derive(Clone, Debug)]
 pub struct CompiledTextStyle {
-    pub font: Option<CompiledSource<String>>,
+    pub font: Option<CompiledSource<Option<String>>>,
     pub size: Option<CompiledNumber>,
     pub tracking: Option<CompiledNumber>,
     pub line_height: Option<CompiledNumber>,
     pub color: Option<CompiledColor>,
     pub align: Option<TextAlignSpec>,
+    pub anchor: Option<CompiledVec2>,
 }
 
 #[derive(Clone, Debug)]
@@ -3203,6 +3204,20 @@ pub fn eval_asset_source(
     }
 }
 
+pub fn eval_nullable_asset_source(
+    s: &CompiledSource<Option<String>>,
+    tctx: &TrackSampleCtx,
+    env: &dyn ExprEnv,
+) -> Result<Option<String>, String> {
+    match s {
+        CompiledSource::Const(v) => Ok(v.clone()),
+        CompiledSource::Track(t) => Ok(eval_discrete_track(t, tctx.domain_value(t.over))),
+        CompiledSource::Expr(e) => eval_expr(e, env)?
+            .as_asset()
+            .map(|id| Some(id.to_string())),
+    }
+}
+
 fn eval_region_source_with_env(
     src: &CompiledSource<RegionLiteral>,
     default_space: Mat2D,
@@ -3659,7 +3674,7 @@ fn validate_node_kind_refs(
 ) -> Result<(), Diagnostic> {
     let ptr = format!("/nodes/{i}");
     match &n.kind {
-        NodeKindSpec::Image { source, .. } | NodeKindSpec::Sprite { source, .. } => {
+        NodeKindSpec::Image { source, .. } => {
             match project.assets.get(source) {
                 Some(a) if a.kind == AssetKind::Image => {}
                 Some(_) => {
@@ -3676,6 +3691,41 @@ fn validate_node_kind_refs(
                         format!("unknown image asset `{source}`"),
                     ));
                 }
+            }
+        }
+        NodeKindSpec::Sprite {
+            source, playback, ..
+        } => {
+            match project.assets.get(source) {
+                Some(a) if a.kind == AssetKind::Image => {}
+                Some(_) => {
+                    return Err(Diagnostic::error(
+                        DiagnosticStage::Semantic,
+                        format!("{ptr}/source"),
+                        format!("asset `{source}` must have kind `image`"),
+                    ));
+                }
+                None => {
+                    return Err(Diagnostic::error(
+                        DiagnosticStage::Semantic,
+                        format!("{ptr}/source"),
+                        format!("unknown image asset `{source}`"),
+                    ));
+                }
+            }
+            if let Some(p) = &playback.progress {
+                let d = collect_p_number_deps(p, &format!("{ptr}/playback/progress"))?;
+                validate_expr_refs(
+                    &d,
+                    project,
+                    schema,
+                    node_index,
+                    signal_names,
+                    &format!("{ptr}/playback/progress"),
+                    false,
+                    false,
+                    true,
+                )?;
             }
         }
         NodeKindSpec::Video {
@@ -3713,7 +3763,9 @@ fn validate_node_kind_refs(
                 )?;
             }
         }
-        NodeKindSpec::Text { style, path, .. } => {
+        NodeKindSpec::Text {
+            style, runs, path, ..
+        } => {
             if let Some(p) = path
                 && !resolves_to_path(&p.shape, &project.shapes, &mut HashSet::new())
             {
@@ -3723,29 +3775,23 @@ fn validate_node_kind_refs(
                     format!("text.path `{}` must resolve to a `path` shape", p.shape),
                 ));
             }
-            for fb in &style.fallback {
-                match project.assets.get(fb) {
-                    Some(a) if a.kind == AssetKind::Font => {}
-                    _ => {
-                        return Err(Diagnostic::error(
-                            DiagnosticStage::Semantic,
-                            format!("{ptr}/style/fallback"),
-                            format!("font fallback `{fb}` must be a declared `font` asset"),
-                        ));
-                    }
-                }
-            }
-            if let Some(Source::Const(f)) = &style.font {
-                match project.assets.get(f) {
-                    Some(a) if a.kind == AssetKind::Font => {}
-                    _ => {
-                        return Err(Diagnostic::error(
-                            DiagnosticStage::Semantic,
-                            format!("{ptr}/style/font"),
-                            format!("font `{f}` must be a declared `font` asset"),
-                        ));
-                    }
-                }
+            validate_text_style_refs(
+                style,
+                &format!("{ptr}/style"),
+                project,
+                schema,
+                node_index,
+                signal_names,
+            )?;
+            for (ri, run) in runs.iter().enumerate() {
+                validate_text_style_refs(
+                    &run.style,
+                    &format!("{ptr}/runs/{ri}/style"),
+                    project,
+                    schema,
+                    node_index,
+                    signal_names,
+                )?;
             }
         }
         NodeKindSpec::Shape { geometry, .. } => {
@@ -4553,6 +4599,144 @@ fn collect_transform_deps(t: &TransformSpec, ptr: &str) -> Result<ExprDeps, Diag
     Ok(d)
 }
 
+fn validate_text_style_refs(
+    style: &TextStyleSpec,
+    ptr: &str,
+    project: &PzcProject,
+    schema: &dyn PzcModeSchema,
+    node_index: &HashMap<String, usize>,
+    signal_names: &BTreeSet<String>,
+) -> Result<(), Diagnostic> {
+    for fb in &style.fallback {
+        match project.assets.get(fb) {
+            Some(a) if a.kind == AssetKind::Font => {}
+            _ => {
+                return Err(Diagnostic::error(
+                    DiagnosticStage::Semantic,
+                    format!("{ptr}/fallback"),
+                    format!("font fallback `{fb}` must be a declared `font` asset"),
+                ));
+            }
+        }
+    }
+    if let Some(font) = &style.font {
+        match font {
+            Source::Const(Some(f)) => match project.assets.get(f) {
+                Some(a) if a.kind == AssetKind::Font => {}
+                _ => {
+                    return Err(Diagnostic::error(
+                        DiagnosticStage::Semantic,
+                        format!("{ptr}/font"),
+                        format!("font `{f}` must be a declared `font` asset"),
+                    ));
+                }
+            },
+            Source::Const(None) => {}
+            Source::Track(tr) => {
+                for (ki, key) in tr.keys.iter().enumerate() {
+                    if let Some(f) = &key.value {
+                        match project.assets.get(f) {
+                            Some(a) if a.kind == AssetKind::Font => {}
+                            _ => {
+                                return Err(Diagnostic::error(
+                                    DiagnosticStage::Semantic,
+                                    format!("{ptr}/font/keys/{ki}/value"),
+                                    format!("font `{f}` must be a declared `font` asset"),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Source::Expr(expr) => {
+                let d = collect_expr_str_deps(expr, &format!("{ptr}/font"))?;
+                validate_expr_refs(
+                    &d,
+                    project,
+                    schema,
+                    node_index,
+                    signal_names,
+                    &format!("{ptr}/font"),
+                    false,
+                    false,
+                    false,
+                )?;
+            }
+        }
+    }
+    if let Some(a) = &style.anchor {
+        let d = collect_p_vec2_deps(a, &format!("{ptr}/anchor"))?;
+        validate_expr_refs(
+            &d,
+            project,
+            schema,
+            node_index,
+            signal_names,
+            &format!("{ptr}/anchor"),
+            false,
+            false,
+            false,
+        )?;
+    }
+    if let Some(s) = &style.size {
+        let d = collect_p_number_deps(s, &format!("{ptr}/size"))?;
+        validate_expr_refs(
+            &d,
+            project,
+            schema,
+            node_index,
+            signal_names,
+            &format!("{ptr}/size"),
+            false,
+            false,
+            false,
+        )?;
+    }
+    if let Some(tr) = &style.tracking {
+        let d = collect_p_number_deps(tr, &format!("{ptr}/tracking"))?;
+        validate_expr_refs(
+            &d,
+            project,
+            schema,
+            node_index,
+            signal_names,
+            &format!("{ptr}/tracking"),
+            false,
+            false,
+            false,
+        )?;
+    }
+    if let Some(lh) = &style.line_height {
+        let d = collect_p_number_deps(lh, &format!("{ptr}/lineHeight"))?;
+        validate_expr_refs(
+            &d,
+            project,
+            schema,
+            node_index,
+            signal_names,
+            &format!("{ptr}/lineHeight"),
+            false,
+            false,
+            false,
+        )?;
+    }
+    if let Some(c) = &style.color {
+        let d = collect_p_color_deps(c, &format!("{ptr}/color"))?;
+        validate_expr_refs(
+            &d,
+            project,
+            schema,
+            node_index,
+            signal_names,
+            &format!("{ptr}/color"),
+            false,
+            false,
+            false,
+        )?;
+    }
+    Ok(())
+}
+
 fn compile_text_style(
     style: &TextStyleSpec,
     ptr: &str,
@@ -4587,6 +4771,11 @@ fn compile_text_style(
             .map(|c| CompiledColor::compile(c).map_err(|e| err("color", e)))
             .transpose()?,
         align: style.align,
+        anchor: style
+            .anchor
+            .as_ref()
+            .map(|a| CompiledVec2::compile(a).map_err(|e| err("anchor", e)))
+            .transpose()?,
     })
 }
 

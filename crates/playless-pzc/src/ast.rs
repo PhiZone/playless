@@ -488,6 +488,7 @@ pub type PBool = Source<bool>;
 pub type PInt = Source<i64>;
 pub type PText = Source<String>;
 pub type PAsset = Source<String>;
+pub type PNullableAsset = Source<Option<String>>;
 pub type PRegion = Source<RegionLiteral>;
 pub type PRatio = Source<f64>;
 
@@ -931,7 +932,7 @@ pub enum TextOverflow {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TextStyleSpec {
-    pub font: Option<PAsset>,
+    pub font: Option<PNullableAsset>,
     pub fallback: Vec<String>,
     pub size: Option<PNumber>,
     pub tracking: Option<PNumber>,
@@ -940,6 +941,7 @@ pub struct TextStyleSpec {
     pub direction: Option<TextDirection>,
     pub writing_mode: Option<WritingMode>,
     pub align: Option<TextAlignSpec>,
+    pub anchor: Option<PVec2>,
     pub wrap: Option<TextWrap>,
     pub overflow: Option<TextOverflow>,
     pub axes: BTreeMap<String, PNumber>,
@@ -2207,6 +2209,18 @@ fn parse_p_asset(val: &JsonValue, ptr: &str) -> Result<PAsset, Diagnostic> {
     parse_source(val, ptr, false, ALL_OVERS, parse_id)
 }
 
+fn parse_nullable_id(val: &JsonValue, ptr: &str) -> Result<Option<String>, Diagnostic> {
+    if matches!(val, JsonValue::Null) {
+        Ok(None)
+    } else {
+        parse_id(val, ptr).map(Some)
+    }
+}
+
+fn parse_p_nullable_asset(val: &JsonValue, ptr: &str) -> Result<PNullableAsset, Diagnostic> {
+    parse_source(val, ptr, false, ALL_OVERS, parse_nullable_id)
+}
+
 fn parse_p_region(val: &JsonValue, ptr: &str) -> Result<PRegion, Diagnostic> {
     parse_source(val, ptr, false, ALL_OVERS, parse_region_lit)
 }
@@ -3368,6 +3382,7 @@ fn parse_text_style(val: &JsonValue, ptr: &str) -> Result<TextStyleSpec, Diagnos
             "direction",
             "writingMode",
             "align",
+            "anchor",
             "wrap",
             "overflow",
             "axes",
@@ -3385,7 +3400,7 @@ fn parse_text_style(val: &JsonValue, ptr: &str) -> Result<TextStyleSpec, Diagnos
     Ok(TextStyleSpec {
         font: obj
             .get("font")
-            .map(|v| parse_p_asset(v, &join_pointer(ptr, "font")))
+            .map(|v| parse_p_nullable_asset(v, &join_pointer(ptr, "font")))
             .transpose()?,
         fallback,
         size: obj
@@ -3444,6 +3459,10 @@ fn parse_text_style(val: &JsonValue, ptr: &str) -> Result<TextStyleSpec, Diagnos
                     format!("invalid align `{other}`"),
                 )),
             })
+            .transpose()?,
+        anchor: obj
+            .get("anchor")
+            .map(|v| parse_p_vec2(v, &join_pointer(ptr, "anchor")))
             .transpose()?,
         wrap: obj
             .get("wrap")
