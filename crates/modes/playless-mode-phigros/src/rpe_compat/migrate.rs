@@ -2944,6 +2944,9 @@ pub fn migrate_rpe_to_pzc_with_files(
                     size: Some(PNumber::Source(Source::Expr(
                         "50 * vars.rpe_x_scale".to_string(),
                     ))),
+                    // RPE spaces multiline text by its tight em line height (excluding font
+                    // line gap), matching `lineHeight: 1.0` in `pzc/1`.
+                    line_height: Some(PNumber::Source(Source::Const(1.0))),
                     // RPE left-aligns multiline text inside its bounding box and positions the
                     // box using normalized `anchor` (Y-up in RPE -> Y-down `[ax, 1 - ay]` in PZC).
                     align: Some(TextAlignSpec::Start),
@@ -5856,6 +5859,11 @@ mod tests {
             .find(|t| t.text == "default1")
             .expect("default1 text should render");
         assert_eq!(td.anchor, [1.0, 0.0]);
+        assert_eq!(
+            td.typography.as_deref().and_then(|t| t.line_height),
+            Some(1.0),
+            "RPE migrated text must lock lineHeight=1.0 to match RPE multiline spacing"
+        );
 
         // #7, #8, #12: At t = 1.2833s (beat 4 is at 1.95s; dt = 0.6667s => dist = 5*120*0.6667 = 400du):
         // - NegSpeedHold (both double-negative and single-negative) emit Hold body meshes!

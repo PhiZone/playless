@@ -467,7 +467,9 @@ pub fn analyze_chart_capabilities_and_budgets(
                     || !style.axes.is_empty()
                     || !style.features.is_empty()
                     || style.writing_mode.is_some()
+                    || style.orientation.is_some()
                     || style.direction.is_some()
+                    || style.stroke.is_some()
                 {
                     caps.insert("rich-text");
                 }

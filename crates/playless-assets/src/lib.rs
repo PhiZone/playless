@@ -2,6 +2,7 @@ pub mod archive;
 pub mod error;
 pub mod font;
 pub mod shader;
+pub mod text_layout;
 pub mod texture;
 
 pub use archive::{ArchiveLimits, AssetArchive, is_video_extension};
@@ -14,6 +15,13 @@ pub use font::{
     runtime_cjk_fallback_font, runtime_protocol_cjk_display_font,
     set_runtime_bold_cjk_fallback_font, set_runtime_cjk_fallback_font,
     set_runtime_protocol_cjk_display_font, with_default_cjk_fallback,
+};
+pub use text_layout::{
+    FontFaceData, FontStackLookup, PositionedGlyph, ScaledFontMetrics, ShapedPathCluster,
+    ShapedPathGlyph, ShapedTextLayout, SingleFontLookup, TextAlignMode, TextClusterTransform,
+    TextDirection, TextLayoutStyle, TextOrientation, TextOverflowMode, TextStrokeStyle,
+    TextStyleSpan, TextWrapMode, TextWritingMode, grapheme_count, layout_rich_text,
+    shape_clusters_for_path,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use font::load_runtime_cjk_fonts_from_dir;

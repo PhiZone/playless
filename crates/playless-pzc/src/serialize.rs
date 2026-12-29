@@ -20,7 +20,8 @@ use crate::ast::{
     PathLayoutSpec, PathOrient, PathOverflow, PathSegmentSpec, PlaybackSpec, PzcProject,
     RegionLiteral, RulesSpec, ScrollSpec, ScrollUnit, SelectorOp, ShaderDefault, ShaderInputSpec,
     ShapeKindSpec, ShapeSpec, SheetSpec, Source, StageAspectSpec, StageSpec, StateValue,
-    StrokeSpec, TextAlignSpec, TextDirection, TextOverflow, TextRunSpec, TextStyleSpec, TextWrap,
+    StrokeSpec, TextAlignSpec, TextDirection, TextOrientation, TextOverflow, TextRunSpec,
+    TextStyleSpec, TextWrap,
     Track, TrackOver, TransformSpec, TypedProperty, Vec2Layer, Vec2LayerValue, Vec2Source,
     WritingMode, linear_to_srgb,
 };
@@ -1004,6 +1005,15 @@ fn text_style_to_json(s: &TextStyleSpec) -> Option<Value> {
             }),
         );
     }
+    if let Some(or) = s.orientation {
+        obj.insert(
+            "orientation".into(),
+            json!(match or {
+                TextOrientation::Mixed => "mixed",
+                TextOrientation::Upright => "upright",
+            }),
+        );
+    }
     if let Some(al) = s.align {
         obj.insert(
             "align".into(),
@@ -1054,6 +1064,9 @@ fn text_style_to_json(s: &TextStyleSpec) -> Option<Value> {
     }
     if let Some(c) = &s.color {
         obj.insert("color".into(), pcolor_to_json(c));
+    }
+    if let Some(st) = &s.stroke {
+        obj.insert("stroke".into(), stroke_to_json(st));
     }
     if obj.is_empty() {
         None

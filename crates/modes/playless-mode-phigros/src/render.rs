@@ -16,20 +16,28 @@ use std::sync::OnceLock;
 use crate::pzc::ast::{
     AnimatorSample, AssetKind, Axis, EffectFallback, FillRule, LinearColor, MediaFit,
     NodeKindSpec, PathOrient, PathOverflow, RegionLiteral, ShaderDefault, TextAlignSpec,
+    TextDirection, TextOrientation, TextOverflow, TextWrap, WritingMode,
 };
 use crate::pzc::{HudSlot, NoteType};
 use crate::pzc::channel::{CompiledSource, TrackSampleCtx, eval_discrete_track};
 use crate::pzc::compiler::{
-    CompiledEffect, CompiledMask, CompiledNodeKind, CompiledProject, CompiledTypedProperty,
-    EvaluatedNodePose, ProjectEvalEnv, eval_nullable_asset_source, eval_text_source,
+    CompiledEffect, CompiledMask, CompiledNodeKind, CompiledProject, CompiledTextStyle,
+    CompiledTypedProperty, EvaluatedNodePose, ProjectEvalEnv, eval_nullable_asset_source,
+    eval_text_source,
 };
 use crate::pzc::geometry::{
     EvalPath, EvalRegion, EvalShape, EvalShapeKind, Mat2D, StageLayout,
 };
-use playless_assets::FontMetrics;
+use playless_assets::{
+    FontFaceData, FontMetrics, FontStackLookup, TextLayoutStyle as AssetsTextLayoutStyle,
+    TextStyleSpan as AssetsTextStyleSpan, grapheme_count,
+};
 use playless_draw::{
     ActionRegion, BlendMode, EffectBlend, EffectPass, FX_PARAM_COUNT, FontId, FramePacket,
-    LayerMask, MaskMode, MeshDraw, MeshVertex, QuadDraw, ShaderId, TextAlign, TextDraw, TextureId,
+    LayerMask, MaskMode, MeshDraw, MeshVertex, QuadDraw, ShaderId, TextAlign, TextAlignMode,
+    TextClusterTransform, TextDirection as DrawTextDirection, TextDraw,
+    TextOrientation as DrawTextOrientation, TextOverflow as DrawTextOverflow, TextSpan, TextStroke,
+    TextTypography, TextWrap as DrawTextWrap, TextWritingMode as DrawTextWritingMode, TextureId,
 };
 use playless_mode_api::{PAUSE_ACTION, ViewportMetrics};
 
@@ -541,53 +549,90 @@ pub fn build_phigros_frame(
                     continue;
                 }
                 let size_du = match &style.size {
-                    Some(s) => s.eval(&tctx, &env)?,
+                    Some(s) => s.eval(&tctx, &env)?.max(1e-3),
                     None => 48.0,
                 };
                 let tracking_du = match &style.tracking {
                     Some(tr) => tr.eval(&tctx, &env)?,
                     None => 0.0,
                 };
+                let line_height = match &style.line_height {
+                    Some(lh) => {
+                        let v = lh.eval(&tctx, &env)?;
+                        (v.is_finite() && v > 0.0).then_some(v as f32)
+                    }
+                    None => None,
+                };
                 let style_col = match &style.color {
                     Some(c) => c.eval(&tctx, &env)?,
                     None => LinearColor::WHITE,
                 };
                 let eff_col = mul_tint_opacity(style_col, pose.tint, pose.opacity);
-                if eff_col.a <= 1e-4 {
+                let stroke_eval = match &style.stroke {
+                    Some(st) => {
+                        let sc = mul_tint_opacity(
+                            st.color.eval(&tctx, &env)?,
+                            pose.tint,
+                            pose.opacity,
+                        );
+                        let sw = st.width.eval(&tctx, &env)?.max(0.0);
+                        (sw > 1e-4 && sc.a > 1e-4).then_some((sc.to_srgb_f32(), sw))
+                    }
+                    None => None,
+                };
+                if eff_col.a <= 1e-4 && stroke_eval.is_none() && runs.is_empty() {
                     continue;
                 }
-                let (font_id, font_metrics) = match &style.font {
-                    Some(cf) => match eval_nullable_asset_source(cf, &tctx, &env)? {
-                        Some(aid) => {
-                            let fid = opts
-                                .assets
-                                .fonts
-                                .get(&aid)
-                                .copied()
-                                .unwrap_or(FontId::DEFAULT);
-                            let fm = opts
-                                .assets
-                                .font_metrics
-                                .get(&aid)
-                                .unwrap_or_else(|| default_font_metrics());
-                            (fid, fm)
-                        }
-                        None => (FontId::DEFAULT, default_font_metrics()),
-                    },
-                    None => (FontId::DEFAULT, default_font_metrics()),
-                };
+                let font_id = resolve_compiled_font_id(style, &opts.assets, &tctx, &env)?;
+                let fallback_fonts: Vec<FontId> = style
+                    .fallback
+                    .iter()
+                    .filter_map(|aid| opts.assets.fonts.get(aid).copied())
+                    .collect();
+                let axes = eval_style_axes(&style.axes, &tctx, &env)?;
+                let features = eval_style_features(&style.features);
+
                 let align = style.align.unwrap_or(TextAlignSpec::Start);
+                let writing_mode = style.writing_mode.unwrap_or(WritingMode::Horizontal);
+                let orientation = style.orientation.unwrap_or(TextOrientation::Mixed);
+                let direction = style.direction.unwrap_or(TextDirection::Auto);
+                let wrap = style.wrap.unwrap_or(TextWrap::Word);
+                let overflow = style.overflow.unwrap_or(if box_size.is_some() {
+                    TextOverflow::Clip
+                } else {
+                    TextOverflow::Visible
+                });
+
                 let draw_align = match align {
                     TextAlignSpec::Start | TextAlignSpec::Justify => TextAlign::Left,
                     TextAlignSpec::Center => TextAlign::Center,
                     TextAlignSpec::End => TextAlign::Right,
+                };
+                let draw_align_mode = match align {
+                    TextAlignSpec::Start => TextAlignMode::Start,
+                    TextAlignSpec::Center => TextAlignMode::Center,
+                    TextAlignSpec::End => TextAlignMode::End,
+                    TextAlignSpec::Justify => TextAlignMode::Justify,
                 };
                 let text_anchor = match &style.anchor {
                     Some(a) => {
                         let v = a.eval(&tctx, &env)?;
                         [v[0] as f32, v[1] as f32]
                     }
-                    None => TextDraw::default_anchor_for_align(draw_align),
+                    None => {
+                        if matches!(
+                            writing_mode,
+                            WritingMode::VerticalRl | WritingMode::VerticalLr
+                        ) {
+                            match align {
+                                TextAlignSpec::Start | TextAlignSpec::Justify => [0.5, 0.0],
+                                TextAlignSpec::Center => [0.5, 0.5],
+                                TextAlignSpec::End => [0.5, 1.0],
+                            }
+                        } else {
+                            TextDraw::default_anchor_for_align(draw_align)
+                        }
+                    }
                 };
                 let has_cluster_anims = compiled.animators.iter().any(|a| {
                     a.sample == AnimatorSample::Cluster
@@ -632,40 +677,20 @@ pub fn build_phigros_frame(
                         pl.orient,
                         pl.overflow,
                         align,
+                        direction,
                         size_du,
                         tracking_du,
                         font_id,
-                        font_metrics,
-                        eff_col,
-                        runs,
-                        has_cluster_anims,
-                        pose.world,
-                        music_time_ns,
-                        &tctx,
-                        &env,
-                        &stage,
-                        &vars,
-                        &poses,
-                        &vis_snap,
-                        sort_key,
-                        out,
-                        &mut stats,
-                    )?;
-                } else if !runs.is_empty() || has_cluster_anims || tracking_du.abs() > 1e-4 {
-                    emit_cluster_text(
-                        compiled,
-                        idx,
-                        &text_str,
-                        align,
-                        text_anchor,
-                        size_du,
-                        tracking_du,
-                        font_id,
-                        font_metrics,
+                        &fallback_fonts,
+                        style.language.as_deref(),
+                        &axes,
+                        &features,
+                        stroke_eval,
                         eff_col,
                         runs,
                         has_cluster_anims,
                         pose,
+                        &opts.assets,
                         music_time_ns,
                         &tctx,
                         &env,
@@ -678,13 +703,6 @@ pub fn build_phigros_frame(
                         &mut stats,
                     )?;
                 } else {
-                    let max_w = match box_size {
-                        Some(b) => {
-                            let v = b.eval(&tctx, &env)?;
-                            Some((v[0] * stage.px_per_du) as f32)
-                        }
-                        None => None,
-                    };
                     let pos_px = stage.stage_to_px(pose.world.transform_point([0.0, 0.0]));
                     let sx = pose.transform.scale[0] as f32;
                     let sy = pose.transform.scale[1] as f32;
@@ -694,14 +712,141 @@ pub fn build_phigros_frame(
                     }
                     let base_px = (size_du * stage.px_per_du) as f32;
                     let raster_px = (base_px * abs_sy).clamp(8.0, 220.0);
-                    let eff_scale = if (base_px * abs_sy) >= 8.0 && (base_px * abs_sy) <= 220.0 {
-                        [sx / abs_sy, sy.signum()]
-                    } else {
-                        [
-                            (base_px * sx) / raster_px.max(1e-3),
-                            (base_px * sy) / raster_px.max(1e-3),
-                        ]
+                    let size_scale = raster_px / base_px.max(1e-3);
+                    let eff_scale = [sx / size_scale, sy / size_scale];
+                    let du_to_layout = (stage.px_per_du as f32) * size_scale;
+
+                    let box_px = match box_size {
+                        Some(b) => {
+                            let v = b.eval(&tctx, &env)?;
+                            Some([v[0] as f32 * du_to_layout, v[1] as f32 * du_to_layout])
+                        }
+                        None => None,
                     };
+                    let stroke = stroke_eval.map(|(sc, sw_du)| TextStroke {
+                        color: sc,
+                        width_px: sw_du as f32 * du_to_layout,
+                    });
+
+                    let mut draw_spans = Vec::with_capacity(runs.len());
+                    for r in runs {
+                        let r_font = match &r.style.font {
+                            Some(cf) => Some(match eval_nullable_asset_source(cf, &tctx, &env)? {
+                                Some(aid) => opts
+                                    .assets
+                                    .fonts
+                                    .get(&aid)
+                                    .copied()
+                                    .unwrap_or(FontId::DEFAULT),
+                                None => FontId::DEFAULT,
+                            }),
+                            None => None,
+                        };
+                        let r_fallbacks: Vec<FontId> = r
+                            .style
+                            .fallback
+                            .iter()
+                            .filter_map(|aid| opts.assets.fonts.get(aid).copied())
+                            .collect();
+                        let r_size = match &r.style.size {
+                            Some(s) => Some((s.eval(&tctx, &env)?.max(1e-3) as f32) * du_to_layout),
+                            None => None,
+                        };
+                        let r_tracking = match &r.style.tracking {
+                            Some(tr) => Some(tr.eval(&tctx, &env)? as f32 * du_to_layout),
+                            None => None,
+                        };
+                        let r_color = match &r.style.color {
+                            Some(c) => Some(
+                                mul_tint_opacity(c.eval(&tctx, &env)?, pose.tint, pose.opacity)
+                                    .to_srgb_f32(),
+                            ),
+                            None => None,
+                        };
+                        let r_stroke = match &r.style.stroke {
+                            Some(st) => {
+                                let sc = mul_tint_opacity(
+                                    st.color.eval(&tctx, &env)?,
+                                    pose.tint,
+                                    pose.opacity,
+                                );
+                                let sw = st.width.eval(&tctx, &env)?.max(0.0) as f32 * du_to_layout;
+                                Some(TextStroke {
+                                    color: sc.to_srgb_f32(),
+                                    width_px: sw,
+                                })
+                            }
+                            None => None,
+                        };
+                        let r_axes = eval_style_axes(&r.style.axes, &tctx, &env)?;
+                        let r_features = eval_style_features(&r.style.features);
+                        draw_spans.push(TextSpan {
+                            range: r.range,
+                            font: r_font,
+                            fallback_fonts: r_fallbacks,
+                            size_px: r_size,
+                            tracking_px: r_tracking,
+                            color: r_color,
+                            stroke: r_stroke,
+                            language: r.style.language.clone(),
+                            axes: r_axes,
+                            features: r_features,
+                        });
+                    }
+
+                    let mut cluster_transforms = Vec::new();
+                    if has_cluster_anims {
+                        let total = grapheme_count(&text_str);
+                        cluster_transforms.reserve(total);
+                        for ci in 0..total {
+                            let progress = if total > 1 {
+                                ci as f64 / (total - 1) as f64
+                            } else {
+                                0.0
+                            };
+                            let (c_off, c_rot, c_scale, op, tint) = compiled.eval_cluster_look(
+                                idx,
+                                ci,
+                                progress,
+                                music_time_ns,
+                                stage,
+                                &vars,
+                                &poses,
+                                &vis_snap,
+                            )?;
+                            let t_srgb = tint.to_srgb_f32();
+                            let op_f = op.clamp(0.0, 1.0) as f32;
+                            cluster_transforms.push(TextClusterTransform {
+                                offset: [
+                                    c_off[0] as f32 * du_to_layout,
+                                    c_off[1] as f32 * du_to_layout,
+                                ],
+                                rotation: c_rot.to_radians() as f32,
+                                scale: [c_scale[0] as f32, c_scale[1] as f32],
+                                color_mul: [t_srgb[0], t_srgb[1], t_srgb[2], t_srgb[3] * op_f],
+                            });
+                        }
+                    }
+
+                    let typography = TextTypography {
+                        fallback_fonts,
+                        line_height,
+                        tracking_px: tracking_du as f32 * du_to_layout,
+                        direction: map_draw_direction(direction),
+                        writing_mode: map_draw_writing_mode(writing_mode),
+                        orientation: map_draw_orientation(orientation),
+                        align_mode: Some(draw_align_mode),
+                        language: style.language.clone(),
+                        box_size: box_px,
+                        wrap: map_draw_wrap(wrap),
+                        overflow: map_draw_overflow(overflow),
+                        axes,
+                        features,
+                        stroke,
+                        spans: draw_spans,
+                        cluster_transforms,
+                    };
+
                     out.push_text(
                         LAYER_STAGE,
                         sort_key,
@@ -714,8 +859,9 @@ pub fn build_phigros_frame(
                             font: font_id,
                             rotation: pose.world_rotation.to_radians() as f32,
                             scale: eff_scale,
-                            max_width: max_w,
+                            max_width: None,
                             text: text_str,
+                            typography: Some(Box::new(typography)),
                         },
                     );
                     stats.text_count += 1;
@@ -2638,56 +2784,121 @@ pub fn layout_text_on_path(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn eval_cluster_style_and_anim(
-    compiled: &CompiledProject,
-    node_idx: usize,
-    cluster_idx: usize,
-    total_clusters: usize,
-    base_size_du: f64,
-    base_col: LinearColor,
-    runs: &[crate::pzc::CompiledTextRun],
-    has_cluster_anims: bool,
-    music_time_ns: i64,
+fn map_draw_direction(d: TextDirection) -> DrawTextDirection {
+    match d {
+        TextDirection::Auto => DrawTextDirection::Auto,
+        TextDirection::Ltr => DrawTextDirection::Ltr,
+        TextDirection::Rtl => DrawTextDirection::Rtl,
+    }
+}
+
+fn map_draw_writing_mode(w: WritingMode) -> DrawTextWritingMode {
+    match w {
+        WritingMode::Horizontal => DrawTextWritingMode::Horizontal,
+        WritingMode::VerticalRl => DrawTextWritingMode::VerticalRl,
+        WritingMode::VerticalLr => DrawTextWritingMode::VerticalLr,
+    }
+}
+
+fn map_draw_orientation(o: TextOrientation) -> DrawTextOrientation {
+    match o {
+        TextOrientation::Mixed => DrawTextOrientation::Mixed,
+        TextOrientation::Upright => DrawTextOrientation::Upright,
+    }
+}
+
+fn map_draw_wrap(w: TextWrap) -> DrawTextWrap {
+    match w {
+        TextWrap::Word => DrawTextWrap::Word,
+        TextWrap::Grapheme => DrawTextWrap::Grapheme,
+        TextWrap::None => DrawTextWrap::None,
+    }
+}
+
+fn map_draw_overflow(o: TextOverflow) -> DrawTextOverflow {
+    match o {
+        TextOverflow::Clip => DrawTextOverflow::Clip,
+        TextOverflow::Ellipsis => DrawTextOverflow::Ellipsis,
+        TextOverflow::Visible => DrawTextOverflow::Visible,
+    }
+}
+
+fn resolve_compiled_font_id(
+    style: &CompiledTextStyle,
+    assets: &AssetBindings,
     tctx: &TrackSampleCtx,
     env: &ProjectEvalEnv<'_>,
-    stage: &StageLayout,
-    vars: &BTreeMap<String, crate::pzc::ExprValue>,
-    poses: &[EvaluatedNodePose],
-    vis_snap: &crate::pzc::RuleEvalSnapshot,
-) -> Result<([f64; 2], f64, [f64; 2], f64, LinearColor), String> {
-    let mut size_du = base_size_du;
-    let mut col = base_col;
-    for r in runs {
-        if cluster_idx >= r.range[0] && cluster_idx < r.range[1] {
-            if let Some(ref s) = r.style.size {
-                size_du = s.eval(tctx, env)?;
-            }
-            if let Some(ref c) = r.style.color {
-                col = c.eval(tctx, env)?;
-            }
+) -> Result<FontId, String> {
+    Ok(match &style.font {
+        Some(cf) => match eval_nullable_asset_source(cf, tctx, env)? {
+            Some(aid) => assets.fonts.get(&aid).copied().unwrap_or(FontId::DEFAULT),
+            None => FontId::DEFAULT,
+        },
+        None => FontId::DEFAULT,
+    })
+}
+
+fn eval_style_axes(
+    axes: &BTreeMap<String, crate::pzc::CompiledNumber>,
+    tctx: &TrackSampleCtx,
+    env: &ProjectEvalEnv<'_>,
+) -> Result<Vec<([u8; 4], f32)>, String> {
+    let mut out = Vec::with_capacity(axes.len());
+    for (tag, val) in axes {
+        let bytes = tag.as_bytes();
+        if bytes.len() == 4 {
+            let v = val.eval(tctx, env)? as f32;
+            out.push(([bytes[0], bytes[1], bytes[2], bytes[3]], v));
         }
     }
-    if !has_cluster_anims {
-        return Ok(([0.0, 0.0], 0.0, [1.0, 1.0], size_du, col));
+    Ok(out)
+}
+
+fn eval_style_features(features: &BTreeMap<String, i64>) -> Vec<([u8; 4], u32)> {
+    let mut out = Vec::with_capacity(features.len());
+    for (tag, &val) in features {
+        let bytes = tag.as_bytes();
+        if bytes.len() == 4 {
+            out.push((
+                [bytes[0], bytes[1], bytes[2], bytes[3]],
+                val.max(0) as u32,
+            ));
+        }
     }
-    let progress = if total_clusters > 1 {
-        cluster_idx as f64 / (total_clusters - 1) as f64
-    } else {
-        0.0
-    };
-    let (look_off, look_rot, look_scale, op, tint) = compiled.eval_cluster_look(
-        node_idx,
-        cluster_idx,
-        progress,
-        music_time_ns,
-        *stage,
-        vars,
-        poses,
-        vis_snap,
-    )?;
-    let final_col = mul_tint_opacity(col, tint, op);
-    Ok((look_off, look_rot, look_scale, size_du, final_col))
+    out
+}
+
+struct AssetMetricsLookup<'a> {
+    by_id: HashMap<u32, &'a [FontFaceData]>,
+    default_faces: &'a [FontFaceData],
+}
+
+impl<'a> AssetMetricsLookup<'a> {
+    fn new(assets: &'a AssetBindings) -> Self {
+        let mut by_id = HashMap::with_capacity(assets.fonts.len());
+        for (aid, &fid) in &assets.fonts {
+            if let Some(fm) = assets.font_metrics.get(aid) {
+                by_id.insert(fid.0, fm.faces());
+            }
+        }
+        Self {
+            by_id,
+            default_faces: default_font_metrics().faces(),
+        }
+    }
+}
+
+impl FontStackLookup for AssetMetricsLookup<'_> {
+    fn font_faces(&self, font_id: u32) -> Option<&[FontFaceData]> {
+        self.by_id
+            .get(&font_id)
+            .copied()
+            .or(Some(self.default_faces))
+    }
+
+    fn default_font_id(&self) -> u32 {
+        FontId::DEFAULT.0
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2703,14 +2914,20 @@ fn emit_path_text(
     orient: PathOrient,
     overflow: PathOverflow,
     align: TextAlignSpec,
+    direction: TextDirection,
     size_du: f64,
     tracking_du: f64,
     font_id: FontId,
-    font_metrics: &FontMetrics,
+    fallback_fonts: &[FontId],
+    language: Option<&str>,
+    axes: &[([u8; 4], f32)],
+    features: &[([u8; 4], u32)],
+    base_stroke: Option<([f32; 4], f64)>,
     color: LinearColor,
     runs: &[crate::pzc::CompiledTextRun],
     has_cluster_anims: bool,
-    world: Mat2D,
+    pose: &EvaluatedNodePose,
+    assets: &AssetBindings,
     music_time_ns: i64,
     tctx: &TrackSampleCtx,
     env: &ProjectEvalEnv<'_>,
@@ -2722,15 +2939,63 @@ fn emit_path_text(
     out: &mut FramePacket,
     stats: &mut FrameStats,
 ) -> Result<(), String> {
-    let advances = font_metrics.measure_char_advances(text, size_du as f32, tracking_du as f32);
-    let cluster_slices: Vec<(String, f64)> = text
-        .chars()
-        .zip(advances.into_iter())
-        .map(|(ch, adv)| (ch.to_string(), adv as f64))
-        .collect();
-    let borrowed: Vec<(&str, f64)> = cluster_slices
+    let cpu_lookup = AssetMetricsLookup::new(assets);
+    let path_style = AssetsTextLayoutStyle {
+        font: font_id.0,
+        fallback_fonts: fallback_fonts.iter().map(|f| f.0).collect(),
+        size_px: size_du as f32,
+        tracking_px: tracking_du as f32,
+        language: language.map(ToString::to_string),
+        direction: match direction {
+            TextDirection::Auto => playless_assets::TextDirection::Auto,
+            TextDirection::Ltr => playless_assets::TextDirection::Ltr,
+            TextDirection::Rtl => playless_assets::TextDirection::Rtl,
+        },
+        axes: axes.to_vec(),
+        features: features.to_vec(),
+        ..Default::default()
+    };
+    let mut path_spans = Vec::with_capacity(runs.len());
+    for r in runs {
+        let r_font = match &r.style.font {
+            Some(cf) => Some(match eval_nullable_asset_source(cf, tctx, env)? {
+                Some(aid) => assets.fonts.get(&aid).copied().unwrap_or(FontId::DEFAULT).0,
+                None => FontId::DEFAULT.0,
+            }),
+            None => None,
+        };
+        let r_size = match &r.style.size {
+            Some(s) => Some(s.eval(tctx, env)?.max(1e-3) as f32),
+            None => None,
+        };
+        let r_tracking = match &r.style.tracking {
+            Some(tr) => Some(tr.eval(tctx, env)? as f32),
+            None => None,
+        };
+        path_spans.push(AssetsTextStyleSpan {
+            range: r.range,
+            font: r_font,
+            fallback_fonts: r
+                .style
+                .fallback
+                .iter()
+                .filter_map(|aid| assets.fonts.get(aid).copied().map(|f| f.0))
+                .collect(),
+            size_px: r_size,
+            tracking_px: r_tracking,
+            color: None,
+            stroke: None,
+            language: r.style.language.clone(),
+            axes: eval_style_axes(&r.style.axes, tctx, env)?,
+            features: eval_style_features(&r.style.features),
+        });
+    }
+
+    let shaped_clusters =
+        FontMetrics::shape_for_path(text, &path_style, &path_spans, &cpu_lookup);
+    let borrowed: Vec<(&str, f64)> = shaped_clusters
         .iter()
-        .map(|(s, a)| (s.as_str(), *a))
+        .map(|c| (c.text.as_str(), c.advance as f64))
         .collect();
     let placed = layout_text_on_path(
         &borrowed,
@@ -2744,128 +3009,140 @@ fn emit_path_text(
         align,
     );
     let total = placed.len();
+    let world = pose.world;
     let world_rot_rad = world.b.atan2(world.a);
-    for (ci, (ch, local_pos, local_rot)) in placed.into_iter().enumerate() {
-        let (c_off, c_rot, c_scale, c_size_du, c_col) = eval_cluster_style_and_anim(
-            compiled,
-            node_idx,
-            ci,
-            total,
-            size_du,
-            color,
-            runs,
-            has_cluster_anims,
-            music_time_ns,
-            tctx,
-            env,
-            stage,
-            vars,
-            poses,
-            vis_snap,
-        )?;
-        if c_col.a <= 1e-4 {
+    for (pi, (ch, local_pos, local_rot)) in placed.into_iter().enumerate() {
+        let ci = shaped_clusters
+            .get(pi)
+            .map(|c| c.cluster_index)
+            .unwrap_or(pi);
+
+        let mut c_size_du = size_du;
+        let mut c_col = color;
+        let mut c_font = font_id;
+        let mut c_fallbacks = fallback_fonts.to_vec();
+        let mut c_axes = axes.to_vec();
+        let mut c_features = features.to_vec();
+        let mut c_lang = language.map(ToString::to_string);
+        let mut c_stroke = base_stroke;
+
+        for r in runs {
+            if ci >= r.range[0] && ci < r.range[1] {
+                if let Some(ref s) = r.style.size {
+                    c_size_du = s.eval(tctx, env)?.max(1e-3);
+                }
+                if let Some(ref c) = r.style.color {
+                    c_col = mul_tint_opacity(c.eval(tctx, env)?, pose.tint, pose.opacity);
+                }
+                if let Some(ref cf) = r.style.font {
+                    c_font = match eval_nullable_asset_source(cf, tctx, env)? {
+                        Some(aid) => assets.fonts.get(&aid).copied().unwrap_or(FontId::DEFAULT),
+                        None => FontId::DEFAULT,
+                    };
+                }
+                if !r.style.fallback.is_empty() {
+                    c_fallbacks = r
+                        .style
+                        .fallback
+                        .iter()
+                        .filter_map(|aid| assets.fonts.get(aid).copied())
+                        .collect();
+                }
+                if let Some(ref st) = r.style.stroke {
+                    let sc = mul_tint_opacity(st.color.eval(tctx, env)?, pose.tint, pose.opacity);
+                    let sw = st.width.eval(tctx, env)?.max(0.0);
+                    c_stroke = (sw > 1e-4 && sc.a > 1e-4).then_some((sc.to_srgb_f32(), sw));
+                }
+                if let Some(ref lang) = r.style.language {
+                    c_lang = Some(lang.clone());
+                }
+                for (tag, v) in eval_style_axes(&r.style.axes, tctx, env)? {
+                    if let Some(slot) = c_axes.iter_mut().find(|(t, _)| *t == tag) {
+                        slot.1 = v;
+                    } else {
+                        c_axes.push((tag, v));
+                    }
+                }
+                for (tag, v) in eval_style_features(&r.style.features) {
+                    if let Some(slot) = c_features.iter_mut().find(|(t, _)| *t == tag) {
+                        slot.1 = v;
+                    } else {
+                        c_features.push((tag, v));
+                    }
+                }
+            }
+        }
+
+        let (c_off, c_rot, c_scale, final_col) = if has_cluster_anims {
+            let progress = if total > 1 {
+                ci as f64 / (total - 1) as f64
+            } else {
+                0.0
+            };
+            let (off, rot, scale, op, tint) = compiled.eval_cluster_look(
+                node_idx,
+                ci,
+                progress,
+                music_time_ns,
+                *stage,
+                vars,
+                poses,
+                vis_snap,
+            )?;
+            let fc = mul_tint_opacity(c_col, tint, op);
+            if let Some((ref mut sc, _)) = c_stroke {
+                let ts = tint.to_srgb_f32();
+                let op_f = op.clamp(0.0, 1.0) as f32;
+                sc[0] *= ts[0];
+                sc[1] *= ts[1];
+                sc[2] *= ts[2];
+                sc[3] *= ts[3] * op_f;
+            }
+            (off, rot, scale, fc)
+        } else {
+            ([0.0, 0.0], 0.0, [1.0, 1.0], c_col)
+        };
+        if final_col.a <= 1e-4 && c_stroke.is_none() {
             continue;
         }
         let px = stage.stage_to_px(
             world.transform_point([local_pos[0] + c_off[0], local_pos[1] + c_off[1]]),
         );
+        let typo = if !c_fallbacks.is_empty()
+            || !c_axes.is_empty()
+            || !c_features.is_empty()
+            || c_lang.is_some()
+            || c_stroke.is_some()
+        {
+            Some(Box::new(TextTypography {
+                fallback_fonts: c_fallbacks,
+                language: c_lang,
+                axes: c_axes,
+                features: c_features,
+                stroke: c_stroke.map(|(sc, sw)| TextStroke {
+                    color: sc,
+                    width_px: (sw * stage.px_per_du) as f32,
+                }),
+                ..Default::default()
+            }))
+        } else {
+            None
+        };
         out.push_text(
             LAYER_STAGE,
             sort_key,
             TextDraw {
                 pos: [px[0] as f32, px[1] as f32],
                 size_px: (c_size_du * stage.px_per_du) as f32,
-                color: c_col.to_srgb_f32(),
+                color: final_col.to_srgb_f32(),
                 align: TextAlign::Center,
                 anchor: [0.5, 0.5],
-                font: font_id,
+                font: c_font,
                 rotation: (world_rot_rad + local_rot + c_rot.to_radians()) as f32,
                 scale: [c_scale[0] as f32, c_scale[1] as f32],
                 max_width: None,
                 text: ch,
-            },
-        );
-        stats.text_count += 1;
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_cluster_text(
-    compiled: &CompiledProject,
-    node_idx: usize,
-    text: &str,
-    _align: TextAlignSpec,
-    anchor: [f32; 2],
-    size_du: f64,
-    tracking_du: f64,
-    font_id: FontId,
-    font_metrics: &FontMetrics,
-    color: LinearColor,
-    runs: &[crate::pzc::CompiledTextRun],
-    has_cluster_anims: bool,
-    pose: &EvaluatedNodePose,
-    music_time_ns: i64,
-    tctx: &TrackSampleCtx,
-    env: &ProjectEvalEnv<'_>,
-    stage: &StageLayout,
-    vars: &BTreeMap<String, crate::pzc::ExprValue>,
-    poses: &[EvaluatedNodePose],
-    vis_snap: &crate::pzc::RuleEvalSnapshot,
-    sort_key: i32,
-    out: &mut FramePacket,
-    stats: &mut FrameStats,
-) -> Result<(), String> {
-    let advances = font_metrics.measure_char_advances(text, size_du as f32, tracking_du as f32);
-    let total_w: f64 = advances.iter().map(|&a| a as f64).sum();
-    let start_x = -(anchor[0] as f64) * total_w;
-    let base_y = (0.5 - anchor[1] as f64) * size_du;
-    let chars: Vec<char> = text.chars().collect();
-    let total = chars.len();
-    let mut cursor = start_x;
-    let world_rot = pose.world_rotation.to_radians();
-    for (ci, (ch, adv)) in chars.into_iter().zip(advances.into_iter()).enumerate() {
-        let adv = adv as f64;
-        let cx = cursor + 0.5 * adv;
-        cursor += adv;
-        let (c_off, c_rot, c_scale, c_size_du, c_col) = eval_cluster_style_and_anim(
-            compiled,
-            node_idx,
-            ci,
-            total,
-            size_du,
-            color,
-            runs,
-            has_cluster_anims,
-            music_time_ns,
-            tctx,
-            env,
-            stage,
-            vars,
-            poses,
-            vis_snap,
-        )?;
-        if c_col.a <= 1e-4 {
-            continue;
-        }
-        let px = stage.stage_to_px(pose.world.transform_point([cx + c_off[0], base_y + c_off[1]]));
-        out.push_text(
-            LAYER_STAGE,
-            sort_key,
-            TextDraw {
-                pos: [px[0] as f32, px[1] as f32],
-                size_px: (c_size_du * stage.px_per_du) as f32,
-                color: c_col.to_srgb_f32(),
-                align: TextAlign::Center,
-                anchor: [0.5, 0.5],
-                font: font_id,
-                rotation: (world_rot + c_rot.to_radians()) as f32,
-                scale: [
-                    (pose.transform.scale[0] * c_scale[0]) as f32,
-                    (pose.transform.scale[1] * c_scale[1]) as f32,
-                ],
-                max_width: None,
-                text: ch.to_string(),
+                typography: typo,
             },
         );
         stats.text_count += 1;
@@ -3384,6 +3661,7 @@ fn emit_native_hud(
                 scale,
                 max_width: None,
                 text: score_str,
+                typography: None,
             },
         );
         stats.text_count += 1;
@@ -3442,6 +3720,7 @@ fn emit_native_hud(
                     scale,
                     max_width: None,
                     text: sub,
+                    typography: None,
                 },
             );
             stats.text_count += 1;
@@ -3470,6 +3749,7 @@ fn emit_native_hud(
                     scale,
                     max_width: None,
                     text: judge.combo.to_string(),
+                    typography: None,
                 },
             );
             stats.text_count += 1;
@@ -3494,6 +3774,7 @@ fn emit_native_hud(
                     scale,
                     max_width: None,
                     text: opts.combo_label.clone(),
+                    typography: None,
                 },
             );
             stats.text_count += 1;
@@ -3525,6 +3806,7 @@ fn emit_native_hud(
                 scale,
                 max_width: None,
                 text: title.to_string(),
+                typography: None,
             },
         );
         stats.text_count += 1;
@@ -3553,6 +3835,7 @@ fn emit_native_hud(
                 scale,
                 max_width: None,
                 text: level,
+                typography: None,
             },
         );
         stats.text_count += 1;

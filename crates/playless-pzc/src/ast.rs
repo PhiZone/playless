@@ -906,6 +906,13 @@ pub enum WritingMode {
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum TextOrientation {
+    #[default]
+    Mixed,
+    Upright,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum TextAlignSpec {
     #[default]
     Start,
@@ -940,6 +947,7 @@ pub struct TextStyleSpec {
     pub language: Option<String>,
     pub direction: Option<TextDirection>,
     pub writing_mode: Option<WritingMode>,
+    pub orientation: Option<TextOrientation>,
     pub align: Option<TextAlignSpec>,
     pub anchor: Option<PVec2>,
     pub wrap: Option<TextWrap>,
@@ -947,6 +955,7 @@ pub struct TextStyleSpec {
     pub axes: BTreeMap<String, PNumber>,
     pub features: BTreeMap<String, i64>,
     pub color: Option<PColor>,
+    pub stroke: Option<StrokeSpec>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3367,6 +3376,15 @@ fn parse_sheet(val: &JsonValue, ptr: &str) -> Result<SheetSpec, Diagnostic> {
     Ok(SheetSpec { frames })
 }
 
+fn parse_stroke(sv: &JsonValue, sp: &str) -> Result<StrokeSpec, Diagnostic> {
+    let sobj = expect_object(sv, sp)?;
+    check_allowed_keys(sobj, sp, &["color", "width"])?;
+    Ok(StrokeSpec {
+        color: parse_p_color(req(sobj, "color", sp)?, &join_pointer(sp, "color"))?,
+        width: parse_p_number(req(sobj, "width", sp)?, &join_pointer(sp, "width"))?,
+    })
+}
+
 fn parse_text_style(val: &JsonValue, ptr: &str) -> Result<TextStyleSpec, Diagnostic> {
     let obj = expect_object(val, ptr)?;
     check_allowed_keys(
@@ -3381,6 +3399,7 @@ fn parse_text_style(val: &JsonValue, ptr: &str) -> Result<TextStyleSpec, Diagnos
             "language",
             "direction",
             "writingMode",
+            "orientation",
             "align",
             "anchor",
             "wrap",
@@ -3388,6 +3407,7 @@ fn parse_text_style(val: &JsonValue, ptr: &str) -> Result<TextStyleSpec, Diagnos
             "axes",
             "features",
             "color",
+            "stroke",
         ],
     )?;
     let mut fallback = Vec::new();
@@ -3447,6 +3467,19 @@ fn parse_text_style(val: &JsonValue, ptr: &str) -> Result<TextStyleSpec, Diagnos
                 },
             )
             .transpose()?,
+        orientation: obj
+            .get("orientation")
+            .map(
+                |v| match expect_string(v, &join_pointer(ptr, "orientation"))? {
+                    "mixed" => Ok(TextOrientation::Mixed),
+                    "upright" => Ok(TextOrientation::Upright),
+                    other => Err(err_struct(
+                        &join_pointer(ptr, "orientation"),
+                        format!("invalid orientation `{other}`"),
+                    )),
+                },
+            )
+            .transpose()?,
         align: obj
             .get("align")
             .map(|v| match expect_string(v, &join_pointer(ptr, "align"))? {
@@ -3501,6 +3534,10 @@ fn parse_text_style(val: &JsonValue, ptr: &str) -> Result<TextStyleSpec, Diagnos
         color: obj
             .get("color")
             .map(|v| parse_p_color(v, &join_pointer(ptr, "color")))
+            .transpose()?,
+        stroke: obj
+            .get("stroke")
+            .map(|sv| parse_stroke(sv, &join_pointer(ptr, "stroke")))
             .transpose()?,
     })
 }
@@ -3818,24 +3855,10 @@ pub(crate) fn parse_node(
                 .get("fill")
                 .map(|v| parse_p_color(v, &join_pointer(ptr, "fill")))
                 .transpose()?;
-            let stroke = match obj.get("stroke") {
-                Some(sv) => {
-                    let sp = join_pointer(ptr, "stroke");
-                    let sobj = expect_object(sv, &sp)?;
-                    check_allowed_keys(sobj, &sp, &["color", "width"])?;
-                    Some(StrokeSpec {
-                        color: parse_p_color(
-                            req(sobj, "color", &sp)?,
-                            &join_pointer(&sp, "color"),
-                        )?,
-                        width: parse_p_number(
-                            req(sobj, "width", &sp)?,
-                            &join_pointer(&sp, "width"),
-                        )?,
-                    })
-                }
-                None => None,
-            };
+            let stroke = obj
+                .get("stroke")
+                .map(|sv| parse_stroke(sv, &join_pointer(ptr, "stroke")))
+                .transpose()?;
             NodeKindSpec::Shape {
                 geometry,
                 fill,

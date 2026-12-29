@@ -27,7 +27,8 @@ pub use ast::{
     HookTrigger, LayerOp, LinearColor, MaskSpec, MaskStage, MediaFit, MetaSpec, NodeKindSpec,
     NodeKindTag, NodeSpec, PAsset, PNullableAsset, PathOrient, PathOverflow, PZC_FORMAT_VERSION,
     PzcProject, ScrollUnit, ShaderDefault, ShaderInputSpec, ShapeKindSpec, ShapeSpec, StateValue,
-    TextAlignSpec, ValueType, parse_project_str, parse_project_str_with_schema,
+    StrokeSpec, TextAlignSpec, TextDirection, TextOrientation, TextOverflow, TextWrap, ValueType,
+    WritingMode, parse_project_str, parse_project_str_with_schema,
     parse_project_value, parse_project_value_with_schema,
 };
 pub use bundle::{
@@ -42,7 +43,8 @@ pub use channel::{
 pub use compiler::{
     CompiledAnimator, CompiledEffect, CompiledGate, CompiledHook, CompiledHookCommand,
     CompiledMask, CompiledNode, CompiledNodeKind, CompiledNoteInfo, CompiledPathLayout,
-    CompiledPlayback, CompiledProject, CompiledStaticEvent, CompiledTextRun, CompiledTextStyle,
+    CompiledPlayback, CompiledProject, CompiledStaticEvent, CompiledStroke, CompiledTextRun,
+    CompiledTextStyle,
     CompiledTransform, CompiledTypedProperty, CompiledWhen, EvaluatedNodePose, EvaluatedTransform,
     RuleEvalSnapshot, SignalSnapshot,
 };

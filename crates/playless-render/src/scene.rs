@@ -95,6 +95,7 @@ pub struct TextRun {
     pub scale: [f32; 2],
     pub max_width: Option<f32>,
     pub text: String,
+    pub typography: Option<Box<draw::TextTypography>>,
 }
 
 impl TextRun {
@@ -126,7 +127,28 @@ impl TextRun {
             scale: [1.0, 1.0],
             max_width: None,
             text: text.into(),
+            typography: None,
         }
+    }
+}
+
+fn convert_text_draw(t: &draw::TextDraw) -> TextRun {
+    TextRun {
+        pos: t.pos,
+        size_px: t.size_px,
+        color: t.color,
+        align: match t.align {
+            draw::TextAlign::Left => TextAlign::Left,
+            draw::TextAlign::Center => TextAlign::Center,
+            draw::TextAlign::Right => TextAlign::Right,
+        },
+        anchor: t.anchor,
+        font: FontId(t.font.0),
+        rotation: t.rotation,
+        scale: t.scale,
+        max_width: t.max_width,
+        text: t.text.clone(),
+        typography: t.typography.clone(),
     }
 }
 
@@ -261,25 +283,7 @@ fn convert_draw_batch(
             indices: m.indices.clone(),
         })
         .collect();
-    let out_texts = texts
-        .iter()
-        .map(|t| TextRun {
-            pos: t.pos,
-            size_px: t.size_px,
-            color: t.color,
-            align: match t.align {
-                draw::TextAlign::Left => TextAlign::Left,
-                draw::TextAlign::Center => TextAlign::Center,
-                draw::TextAlign::Right => TextAlign::Right,
-            },
-            anchor: t.anchor,
-            font: FontId(t.font.0),
-            rotation: t.rotation,
-            scale: t.scale,
-            max_width: t.max_width,
-            text: t.text.clone(),
-        })
-        .collect();
+    let out_texts = texts.iter().map(convert_text_draw).collect();
     (sprites, out_meshes, out_texts)
 }
 
@@ -361,26 +365,7 @@ impl RenderScene {
                 })
                 .collect();
 
-            let texts = layer
-                .texts
-                .iter()
-                .map(|t| TextRun {
-                    pos: t.pos,
-                    size_px: t.size_px,
-                    color: t.color,
-                    align: match t.align {
-                        draw::TextAlign::Left => TextAlign::Left,
-                        draw::TextAlign::Center => TextAlign::Center,
-                        draw::TextAlign::Right => TextAlign::Right,
-                    },
-                    anchor: t.anchor,
-                    font: FontId(t.font.0),
-                    rotation: t.rotation,
-                    scale: t.scale,
-                    max_width: t.max_width,
-                    text: t.text.clone(),
-                })
-                .collect();
+            let texts = layer.texts.iter().map(convert_text_draw).collect();
 
             layers.push(SceneLayer {
                 layer_id: layer.layer_id,

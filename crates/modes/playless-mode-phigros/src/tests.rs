@@ -948,3 +948,124 @@ fn offscreen_line_far_distance_notes_render_when_visible_on_stage() {
         "on-stage far-distance hold crossing stage center must not be culled by local note_distance"
     );
 }
+
+#[test]
+fn rich_text_node_lowers_all_typography_fields_runs_and_cluster_animator() {
+    use playless_draw::{
+        FontId, FramePacket, TextAlignMode, TextDirection, TextOrientation, TextOverflow,
+        TextWrap, TextWritingMode,
+    };
+
+    let src = r##"{
+        "format": "pzc/1",
+        "mode": "phigros/1",
+        "music": "bgm",
+        "assets": {
+            "bgm": { "kind": "audio", "path": "bgm.wav" },
+            "f_main": { "kind": "font", "path": "main.ttf" },
+            "f_fb": { "kind": "font", "path": "fb.ttf" }
+        },
+        "timing": { "tempo": 120 },
+        "nodes": [
+            {
+                "id": "lyric",
+                "kind": "text",
+                "content": "AB\nCD",
+                "box": [240, 120],
+                "style": {
+                    "font": "f_main",
+                    "fallback": ["f_fb"],
+                    "size": 40,
+                    "tracking": 4,
+                    "lineHeight": 1.35,
+                    "language": "ja",
+                    "direction": "rtl",
+                    "writingMode": "verticalRL",
+                    "orientation": "upright",
+                    "align": "justify",
+                    "anchor": [0.5, 0.0],
+                    "wrap": "grapheme",
+                    "overflow": "ellipsis",
+                    "axes": { "wght": 700 },
+                    "features": { "tnum": 1 },
+                    "color": "#ffffffff",
+                    "stroke": { "color": "#000000ff", "width": 3 }
+                },
+                "runs": [
+                    {
+                        "range": [0, 2],
+                        "style": {
+                            "font": "f_fb",
+                            "size": 50,
+                            "color": "#ff0000ff",
+                            "stroke": { "color": "#00ff00ff", "width": 2 }
+                        }
+                    }
+                ]
+            }
+        ],
+        "animators": [
+            {
+                "id": "wave",
+                "target": { "ids": ["lyric"] },
+                "sample": "cluster",
+                "ops": [
+                    { "channel": "look.offset", "op": "add", "value": { "type": "vec2", "value": [0, 10] } }
+                ]
+            }
+        ]
+    }"##;
+
+    let mut mode = PhigrosMode::from_json_str(
+        src,
+        PhigrosConfig {
+            autoplay: true,
+            ..Default::default()
+        },
+    )
+    .expect("compile rich text chart");
+    mode.config.render.hide_default_hud = true;
+    mode.asset_bindings_mut()
+        .fonts
+        .insert("f_main".to_string(), FontId(100));
+    mode.asset_bindings_mut()
+        .fonts
+        .insert("f_fb".to_string(), FontId(101));
+
+    let vp = crate::mode::viewport_px(1350, 900);
+    let mut pkt = FramePacket::default();
+    mode.build_frame_with_stats(
+        &EvalContext {
+            music_time: MusicTime::ZERO,
+            viewport: vp,
+        },
+        &mut pkt,
+    )
+    .expect("build_frame_with_stats must succeed");
+
+    let texts: Vec<_> = pkt.layers.iter().flat_map(|l| &l.texts).collect();
+    assert_eq!(texts.len(), 1, "rich text with runs + cluster anim must emit 1 unified TextDraw");
+    let td = texts[0];
+    assert_eq!(td.font, FontId(100));
+    assert_eq!(td.anchor, [0.5, 0.0]);
+    let typo = td.typography.as_deref().expect("typography payload present");
+    assert_eq!(typo.fallback_fonts, vec![FontId(101)]);
+    assert_eq!(typo.line_height, Some(1.35));
+    assert!(typo.tracking_px > 0.0);
+    assert_eq!(typo.language.as_deref(), Some("ja"));
+    assert_eq!(typo.direction, TextDirection::Rtl);
+    assert_eq!(typo.writing_mode, TextWritingMode::VerticalRl);
+    assert_eq!(typo.orientation, TextOrientation::Upright);
+    assert_eq!(typo.align_mode, Some(TextAlignMode::Justify));
+    assert_eq!(typo.wrap, TextWrap::Grapheme);
+    assert_eq!(typo.overflow, TextOverflow::Ellipsis);
+    assert!(typo.box_size.is_some());
+    assert_eq!(typo.axes, vec![(*b"wght", 700.0)]);
+    assert_eq!(typo.features, vec![(*b"tnum", 1)]);
+    assert!(typo.stroke.is_some());
+    assert_eq!(typo.spans.len(), 1);
+    assert_eq!(typo.spans[0].font, Some(FontId(101)));
+    assert!(typo.spans[0].stroke.is_some());
+    assert_eq!(typo.cluster_transforms.len(), 5, "AB\\nCD has 5 grapheme clusters");
+    assert!(typo.cluster_transforms[0].offset[1].abs() > 1.0);
+}

@@ -12,8 +12,9 @@ use crate::ast::{
     LinearColor, MaskSpec, MaskStage, MediaFit, NodeKindSpec, NodeKindTag, NodeSpec, PBool, PColor,
     PInt, PNumber, PRatio, PRatios, PRegion, PText, PVec2, PathOrient, PathOverflow,
     PlaybackSpec, PzcProject, RegionLiteral, ScrollSpec, ScrollUnit, ShapeKindSpec, ShapeSpec,
-    Source, StageAspectSpec, StateValue, TextAlignSpec, TextStyleSpec, TrackOver, TransformSpec,
-    TypedProperty, ValueType, Vec2LayerValue, Vec2Source,
+    Source, StageAspectSpec, StateValue, TextAlignSpec, TextDirection, TextOrientation,
+    TextOverflow, TextStyleSpec, TextWrap, TrackOver, TransformSpec, TypedProperty, ValueType,
+    Vec2LayerValue, Vec2Source, WritingMode,
 };
 use crate::mode_schema::{PermissiveModeSchema, PzcModeSchema};
 use crate::channel::{
@@ -445,14 +446,30 @@ pub struct CompiledPathLayout {
 }
 
 #[derive(Clone, Debug)]
+pub struct CompiledStroke {
+    pub color: CompiledColor,
+    pub width: CompiledNumber,
+}
+
+#[derive(Clone, Debug)]
 pub struct CompiledTextStyle {
     pub font: Option<CompiledSource<Option<String>>>,
+    pub fallback: Vec<String>,
     pub size: Option<CompiledNumber>,
     pub tracking: Option<CompiledNumber>,
     pub line_height: Option<CompiledNumber>,
-    pub color: Option<CompiledColor>,
+    pub language: Option<String>,
+    pub direction: Option<TextDirection>,
+    pub writing_mode: Option<WritingMode>,
+    pub orientation: Option<TextOrientation>,
     pub align: Option<TextAlignSpec>,
     pub anchor: Option<CompiledVec2>,
+    pub wrap: Option<TextWrap>,
+    pub overflow: Option<TextOverflow>,
+    pub axes: BTreeMap<String, CompiledNumber>,
+    pub features: BTreeMap<String, i64>,
+    pub color: Option<CompiledColor>,
+    pub stroke: Option<CompiledStroke>,
 }
 
 #[derive(Clone, Debug)]
@@ -4734,6 +4751,62 @@ fn validate_text_style_refs(
             false,
         )?;
     }
+    for (tag, val) in &style.axes {
+        if tag.len() != 4 || !tag.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+            return Err(Diagnostic::error(
+                DiagnosticStage::Semantic,
+                format!("{ptr}/axes/{tag}"),
+                format!("OpenType variation axis tag `{tag}` must be exactly 4 ASCII characters"),
+            ));
+        }
+        let d = collect_p_number_deps(val, &format!("{ptr}/axes/{tag}"))?;
+        validate_expr_refs(
+            &d,
+            project,
+            schema,
+            node_index,
+            signal_names,
+            &format!("{ptr}/axes/{tag}"),
+            false,
+            false,
+            false,
+        )?;
+    }
+    for tag in style.features.keys() {
+        if tag.len() != 4 || !tag.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+            return Err(Diagnostic::error(
+                DiagnosticStage::Semantic,
+                format!("{ptr}/features/{tag}"),
+                format!("OpenType feature tag `{tag}` must be exactly 4 ASCII characters"),
+            ));
+        }
+    }
+    if let Some(st) = &style.stroke {
+        let dc = collect_p_color_deps(&st.color, &format!("{ptr}/stroke/color"))?;
+        validate_expr_refs(
+            &dc,
+            project,
+            schema,
+            node_index,
+            signal_names,
+            &format!("{ptr}/stroke/color"),
+            false,
+            false,
+            false,
+        )?;
+        let dw = collect_p_number_deps(&st.width, &format!("{ptr}/stroke/width"))?;
+        validate_expr_refs(
+            &dw,
+            project,
+            schema,
+            node_index,
+            signal_names,
+            &format!("{ptr}/stroke/width"),
+            false,
+            false,
+            false,
+        )?;
+    }
     Ok(())
 }
 
@@ -4744,12 +4817,28 @@ fn compile_text_style(
     let err = |field: &str, e: String| {
         Diagnostic::error(DiagnosticStage::Semantic, format!("{ptr}/{field}"), e)
     };
+    let mut axes = BTreeMap::new();
+    for (tag, val) in &style.axes {
+        let compiled = CompiledNumber::compile(val).map_err(|e| err(&format!("axes/{tag}"), e))?;
+        axes.insert(tag.clone(), compiled);
+    }
+    let stroke = style
+        .stroke
+        .as_ref()
+        .map(|st| {
+            Ok(CompiledStroke {
+                color: CompiledColor::compile(&st.color).map_err(|e| err("stroke/color", e))?,
+                width: CompiledNumber::compile(&st.width).map_err(|e| err("stroke/width", e))?,
+            })
+        })
+        .transpose()?;
     Ok(CompiledTextStyle {
         font: style
             .font
             .as_ref()
             .map(|f| CompiledSource::compile(f).map_err(|e| err("font", e)))
             .transpose()?,
+        fallback: style.fallback.clone(),
         size: style
             .size
             .as_ref()
@@ -4765,17 +4854,26 @@ fn compile_text_style(
             .as_ref()
             .map(|lh| CompiledNumber::compile(lh).map_err(|e| err("lineHeight", e)))
             .transpose()?,
-        color: style
-            .color
-            .as_ref()
-            .map(|c| CompiledColor::compile(c).map_err(|e| err("color", e)))
-            .transpose()?,
+        language: style.language.clone(),
+        direction: style.direction,
+        writing_mode: style.writing_mode,
+        orientation: style.orientation,
         align: style.align,
         anchor: style
             .anchor
             .as_ref()
             .map(|a| CompiledVec2::compile(a).map_err(|e| err("anchor", e)))
             .transpose()?,
+        wrap: style.wrap,
+        overflow: style.overflow,
+        axes,
+        features: style.features.clone(),
+        color: style
+            .color
+            .as_ref()
+            .map(|c| CompiledColor::compile(c).map_err(|e| err("color", e)))
+            .transpose()?,
+        stroke,
     })
 }
 

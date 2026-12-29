@@ -8,7 +8,11 @@ repository.workspace = true
 description = "Archive loading, multi-format texture loading, dynamic TrueType/OpenType font atlases, and naga PlaylessShaderABI validation/GLSL transpilation."
 
 [dependencies]
-ab_glyph.workspace = true
+harfrust.workspace = true
+swash.workspace = true
+unicode-bidi.workspace = true
+unicode-linebreak.workspace = true
+unicode-segmentation.workspace = true
 image.workspace = true
 naga.workspace = true
 zip.workspace = true

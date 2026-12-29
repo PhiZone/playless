@@ -1318,13 +1318,15 @@ pub fn pzc_v1_schema(known_modes: &[&dyn PzcModeSchema]) -> Schema {
                 "language": { "type": "string" },
                 "direction": { "enum": ["auto", "ltr", "rtl"] },
                 "writingMode": { "enum": ["horizontal", "verticalRL", "verticalLR"] },
+                "orientation": { "enum": ["mixed", "upright"] },
                 "align": { "enum": ["start", "center", "end", "justify"] },
                 "anchor": r("PVec2"),
                 "wrap": { "enum": ["word", "grapheme", "none"] },
                 "overflow": { "enum": ["clip", "ellipsis", "visible"] },
                 "axes": id_map_of(r("PNumber")),
                 "features": id_map_of(r("SafeInt")),
-                "color": r("PColor")
+                "color": r("PColor"),
+                "stroke": r("Stroke")
             }
         }),
     );
@@ -2348,7 +2350,14 @@ mod tests {
                             ]
                         },
                         "align": "start",
-                        "anchor": [1, 0]
+                        "anchor": [1, 0],
+                        "lineHeight": 1.25,
+                        "tracking": 1.5,
+                        "writingMode": "verticalRL",
+                        "orientation": "upright",
+                        "axes": { "wght": 700 },
+                        "features": { "tnum": 1 },
+                        "stroke": { "color": "#000000ff", "width": 2.5 }
                     }
                 },
                 {

@@ -2,7 +2,12 @@ use std::collections::HashMap;
 use std::num::NonZeroU64;
 
 use bytemuck::{Pod, Zeroable};
-use playless_assets::font::{DynamicAlphaFontAtlas, TextHorizontalAlign, default_font_stack};
+use playless_assets::font::{DynamicAlphaFontAtlas, default_font_stack};
+use playless_assets::text_layout::{
+    FontFaceData, FontStackLookup, ShapedTextLayout, TextAlignMode, TextClusterTransform,
+    TextDirection, TextLayoutStyle, TextOrientation, TextOverflowMode, TextStrokeStyle,
+    TextStyleSpan, TextWrapMode, TextWritingMode, layout_rich_text,
+};
 use playless_assets::shader::{all_builtin_shaders, validate_post_fx_wgsl};
 use playless_assets::texture::TextureData;
 
@@ -2184,6 +2189,7 @@ impl FrameRenderer {
         sprites: &[SpriteBatch],
         meshes: &[MeshBatch],
         texts: &[TextRun],
+        staged_layouts: &HashMap<usize, (ShapedTextLayout, [f32; 2])>,
     ) -> Vec<DrawOp> {
         let mut ops = Vec::new();
 
@@ -2222,57 +2228,109 @@ impl FrameRenderer {
 
         if !texts.is_empty() {
             let mut active_batch: Option<(FontId, u32)> = None;
-            for run in texts {
-                let font_id = if self.fonts.contains_key(&run.font) {
-                    run.font
-                } else {
-                    FontId::DEFAULT
-                };
-                let align = match run.align {
-                    TextAlign::Left => TextHorizontalAlign::Left,
-                    TextAlign::Center => TextHorizontalAlign::Center,
-                    TextAlign::Right => TextHorizontalAlign::Right,
-                };
-                let Some(gpu_font) = self.fonts.get(&font_id) else {
-                    continue;
-                };
-                let (eff_size, scale) = effective_text_params(&gpu_font.atlas, run);
-                let quads = gpu_font.atlas.layout_text(
-                    &run.text,
-                    run.pos,
-                    eff_size,
-                    align,
-                    run.anchor,
-                    scale,
-                    run.rotation,
-                );
-                if quads.is_empty() {
-                    continue;
-                }
-                match active_batch {
-                    Some((bf, _)) if bf == font_id => {}
+            let flush_or_switch = |active: &mut Option<(FontId, u32)>,
+                                   target_font: FontId,
+                                   cpu_len: u32,
+                                   ops: &mut Vec<DrawOp>| {
+                match *active {
+                    Some((bf, _)) if bf == target_font => {}
                     Some((bf, start)) => {
-                        let end = self.cpu_texts.len() as u32;
-                        if end > start {
+                        if cpu_len > start {
                             ops.push(DrawOp::Text {
                                 font: bf,
                                 instance_start: start,
-                                instance_end: end,
+                                instance_end: cpu_len,
                             });
                         }
-                        active_batch = Some((font_id, end));
+                        *active = Some((target_font, cpu_len));
                     }
                     None => {
-                        active_batch = Some((font_id, self.cpu_texts.len() as u32));
+                        *active = Some((target_font, cpu_len));
                     }
                 }
-                for q in quads {
+            };
+
+            for run in texts {
+                let key = std::ptr::from_ref(run) as usize;
+                let Some((shaped, eff_scale)) = staged_layouts.get(&key) else {
+                    continue;
+                };
+                if shaped.glyphs.is_empty() {
+                    continue;
+                }
+                // Stroke pass first so strokes never occlude neighboring fill glyphs.
+                for g in &shaped.glyphs {
+                    let Some(st) = g.stroke else {
+                        continue;
+                    };
+                    if st.width_px <= 1e-3 || st.color[3] <= 1e-4 {
+                        continue;
+                    }
+                    let fid = if self.fonts.contains_key(&FontId(g.font_id)) {
+                        FontId(g.font_id)
+                    } else {
+                        FontId::DEFAULT
+                    };
+                    let Some(gpu_font) = self.fonts.get(&fid) else {
+                        continue;
+                    };
+                    let Some(q) = gpu_font.atlas.emit_positioned_glyph(
+                        g,
+                        st.width_px,
+                        run.pos,
+                        *eff_scale,
+                        run.rotation,
+                    ) else {
+                        continue;
+                    };
+                    flush_or_switch(
+                        &mut active_batch,
+                        fid,
+                        self.cpu_texts.len() as u32,
+                        &mut ops,
+                    );
                     self.cpu_texts.push(SpriteInstance {
                         pos: q.pos,
                         size: q.size,
                         rotation: q.rotation,
                         uv_rect: q.uv_rect,
-                        color: run.color,
+                        color: st.color,
+                    });
+                }
+                // Fill pass.
+                for g in &shaped.glyphs {
+                    if g.color[3] <= 1e-4 {
+                        continue;
+                    }
+                    let fid = if self.fonts.contains_key(&FontId(g.font_id)) {
+                        FontId(g.font_id)
+                    } else {
+                        FontId::DEFAULT
+                    };
+                    let Some(gpu_font) = self.fonts.get(&fid) else {
+                        continue;
+                    };
+                    let Some(q) = gpu_font.atlas.emit_positioned_glyph(
+                        g,
+                        0.0,
+                        run.pos,
+                        *eff_scale,
+                        run.rotation,
+                    ) else {
+                        continue;
+                    };
+                    flush_or_switch(
+                        &mut active_batch,
+                        fid,
+                        self.cpu_texts.len() as u32,
+                        &mut ops,
+                    );
+                    self.cpu_texts.push(SpriteInstance {
+                        pos: q.pos,
+                        size: q.size,
+                        rotation: q.rotation,
+                        uv_rect: q.uv_rect,
+                        color: g.color,
                     });
                 }
             }
@@ -2323,7 +2381,7 @@ impl FrameRenderer {
                 playless_assets::font::nocturne_ui_font_faces as fn() -> Vec<(Vec<u8>, f32)>,
             ),
         ];
-        let all_texts = layers
+        let all_texts: Vec<&TextRun> = layers
             .iter()
             .flat_map(|layer| layer.texts.iter())
             .chain(
@@ -2335,8 +2393,11 @@ impl FrameRenderer {
                 effect_blends
                     .iter()
                     .flat_map(|b| b.masks.iter().flat_map(|m| m.texts.iter())),
-            );
-        for run in all_texts {
+            )
+            .collect();
+
+        // Register any lazily used built-in UI font stacks before shaping.
+        for run in &all_texts {
             if !self.fonts.contains_key(&run.font)
                 && let Some((_, builder)) = builtin_ui_fonts.iter().find(|(id, _)| *id == run.font)
             {
@@ -2344,15 +2405,43 @@ impl FrameRenderer {
                 self.register_font_faces(device, queue, run.font, &faces)
                     .expect("embedded UI font stack must load");
             }
-            let id = if self.fonts.contains_key(&run.font) {
-                run.font
-            } else {
-                FontId::DEFAULT
-            };
-            if let Some(font) = self.fonts.get_mut(&id) {
-                let (eff_size, _eff_scale) = effective_text_params(&font.atlas, run);
-                font.atlas.ensure_text(&run.text, eff_size);
+        }
+
+        // Shape every text run once, rasterize all referenced glyphs across font atlases,
+        // and upload any dirty atlases before emitting UVs.
+        let mut staged_layouts: HashMap<usize, (ShapedTextLayout, [f32; 2])> =
+            HashMap::with_capacity(all_texts.len());
+        for run in &all_texts {
+            let (shaped, eff_scale) = layout_text_run(&self.fonts, run);
+            for g in &shaped.glyphs {
+                let fid = if self.fonts.contains_key(&FontId(g.font_id)) {
+                    FontId(g.font_id)
+                } else {
+                    FontId::DEFAULT
+                };
+                if let Some(gpu_font) = self.fonts.get_mut(&fid) {
+                    gpu_font.atlas.ensure_glyph(
+                        g.face_index,
+                        g.glyph_id,
+                        g.size_px,
+                        &g.normalized_coords,
+                        0.0,
+                    );
+                    if let Some(st) = g.stroke
+                        && st.width_px > 1e-3
+                        && st.color[3] > 1e-4
+                    {
+                        gpu_font.atlas.ensure_glyph(
+                            g.face_index,
+                            g.glyph_id,
+                            g.size_px,
+                            &g.normalized_coords,
+                            st.width_px,
+                        );
+                    }
+                }
             }
+            staged_layouts.insert(std::ptr::from_ref(*run) as usize, (shaped, eff_scale));
         }
         for font in self.fonts.values_mut().filter(|f| f.atlas.dirty) {
             font.atlas.dirty = false;
@@ -2378,7 +2467,7 @@ impl FrameRenderer {
         for (key, ms) in layer_masks {
             let entry = mask_map.entry(*key).or_default();
             for m in ms {
-                let ops = self.stage_draw_batch(&m.sprites, &m.meshes, &m.texts);
+                let ops = self.stage_draw_batch(&m.sprites, &m.meshes, &m.texts, &staged_layouts);
                 entry.push(StagedMask {
                     mode: m.mode,
                     invert: m.invert,
@@ -2393,7 +2482,7 @@ impl FrameRenderer {
         for b in effect_blends {
             let mut masks = Vec::with_capacity(b.masks.len());
             for m in &b.masks {
-                let ops = self.stage_draw_batch(&m.sprites, &m.meshes, &m.texts);
+                let ops = self.stage_draw_batch(&m.sprites, &m.meshes, &m.texts, &staged_layouts);
                 masks.push(StagedMask {
                     mode: m.mode,
                     invert: m.invert,
@@ -2415,7 +2504,8 @@ impl FrameRenderer {
         let mut out_layers = Vec::with_capacity(layers.len());
         for idx in sorted_indices {
             let layer = &layers[idx];
-            let ops = self.stage_draw_batch(&layer.sprites, &layer.meshes, &layer.texts);
+            let ops =
+                self.stage_draw_batch(&layer.sprites, &layer.meshes, &layer.texts, &staged_layouts);
             let masks = mask_map
                 .remove(&(layer.layer_id, layer.sort_key))
                 .unwrap_or_default();
@@ -2779,24 +2869,159 @@ fn build_range_plan(effects: &[(usize, PostFxPass)], layers: &[LayerOps]) -> Ran
     RangePlan { roots, max_depth }
 }
 
-fn effective_text_params(
-    atlas: &DynamicAlphaFontAtlas,
+struct GpuFontLookup<'a>(&'a HashMap<FontId, GpuFont>);
+
+impl FontStackLookup for GpuFontLookup<'_> {
+    fn font_faces(&self, font_id: u32) -> Option<&[FontFaceData]> {
+        self.0
+            .get(&FontId(font_id))
+            .or_else(|| self.0.get(&FontId::DEFAULT))
+            .map(|g| g.atlas.faces())
+    }
+
+    fn default_font_id(&self) -> u32 {
+        FontId::DEFAULT.0
+    }
+}
+
+fn build_text_layout_inputs(
     run: &crate::scene::TextRun,
-) -> (f32, [f32; 2]) {
+    size_px: f32,
+) -> (TextLayoutStyle, Vec<TextStyleSpan>, Vec<TextClusterTransform>) {
+    let default_align = match run.align {
+        TextAlign::Left => TextAlignMode::Start,
+        TextAlign::Center => TextAlignMode::Center,
+        TextAlign::Right => TextAlignMode::End,
+    };
+    let Some(typo) = run.typography.as_deref() else {
+        let style = TextLayoutStyle {
+            font: run.font.0,
+            size_px,
+            color: run.color,
+            align: default_align,
+            anchor: run.anchor,
+            ..Default::default()
+        };
+        return (style, Vec::new(), Vec::new());
+    };
+
+    let align = match typo.align_mode {
+        Some(playless_draw::TextAlignMode::Start) => TextAlignMode::Start,
+        Some(playless_draw::TextAlignMode::Center) => TextAlignMode::Center,
+        Some(playless_draw::TextAlignMode::End) => TextAlignMode::End,
+        Some(playless_draw::TextAlignMode::Justify) => TextAlignMode::Justify,
+        None => default_align,
+    };
+    let direction = match typo.direction {
+        playless_draw::TextDirection::Auto => TextDirection::Auto,
+        playless_draw::TextDirection::Ltr => TextDirection::Ltr,
+        playless_draw::TextDirection::Rtl => TextDirection::Rtl,
+    };
+    let writing_mode = match typo.writing_mode {
+        playless_draw::TextWritingMode::Horizontal => TextWritingMode::Horizontal,
+        playless_draw::TextWritingMode::VerticalRl => TextWritingMode::VerticalRl,
+        playless_draw::TextWritingMode::VerticalLr => TextWritingMode::VerticalLr,
+    };
+    let orientation = match typo.orientation {
+        playless_draw::TextOrientation::Mixed => TextOrientation::Mixed,
+        playless_draw::TextOrientation::Upright => TextOrientation::Upright,
+    };
+    let wrap = match typo.wrap {
+        playless_draw::TextWrap::Word => TextWrapMode::Word,
+        playless_draw::TextWrap::Grapheme => TextWrapMode::Grapheme,
+        playless_draw::TextWrap::None => TextWrapMode::None,
+    };
+    let overflow = match typo.overflow {
+        playless_draw::TextOverflow::Clip => TextOverflowMode::Clip,
+        playless_draw::TextOverflow::Ellipsis => TextOverflowMode::Ellipsis,
+        playless_draw::TextOverflow::Visible => TextOverflowMode::Visible,
+    };
+    let stroke = typo.stroke.map(|s| TextStrokeStyle {
+        color: s.color,
+        width_px: s.width_px,
+    });
+    let style = TextLayoutStyle {
+        font: run.font.0,
+        fallback_fonts: typo.fallback_fonts.iter().map(|f| f.0).collect(),
+        size_px,
+        line_height: typo.line_height,
+        tracking_px: typo.tracking_px,
+        color: run.color,
+        stroke,
+        language: typo.language.clone(),
+        direction,
+        writing_mode,
+        orientation,
+        align,
+        anchor: run.anchor,
+        box_size: typo.box_size,
+        wrap,
+        overflow,
+        axes: typo.axes.clone(),
+        features: typo.features.clone(),
+    };
+    let spans: Vec<TextStyleSpan> = typo
+        .spans
+        .iter()
+        .map(|sp| TextStyleSpan {
+            range: sp.range,
+            font: sp.font.map(|f| f.0),
+            fallback_fonts: sp.fallback_fonts.iter().map(|f| f.0).collect(),
+            size_px: sp.size_px,
+            tracking_px: sp.tracking_px,
+            color: sp.color,
+            stroke: sp.stroke.map(|s| TextStrokeStyle {
+                color: s.color,
+                width_px: s.width_px,
+            }),
+            language: sp.language.clone(),
+            axes: sp.axes.clone(),
+            features: sp.features.clone(),
+        })
+        .collect();
+    let cluster_transforms: Vec<TextClusterTransform> = typo
+        .cluster_transforms
+        .iter()
+        .map(|ct| TextClusterTransform {
+            offset: ct.offset,
+            rotation: ct.rotation,
+            scale: ct.scale,
+            color_mul: ct.color_mul,
+        })
+        .collect();
+    (style, spans, cluster_transforms)
+}
+
+fn layout_text_run(
+    fonts: &HashMap<FontId, GpuFont>,
+    run: &crate::scene::TextRun,
+) -> (ShapedTextLayout, [f32; 2]) {
+    let lookup = GpuFontLookup(fonts);
+    let (style, spans, cluster_transforms) = build_text_layout_inputs(run, run.size_px);
+    let shaped = layout_rich_text(&run.text, &style, &spans, &cluster_transforms, &lookup);
     let mut scale = run.scale;
     if let Some(limit) = run.max_width {
-        let width = atlas.measure_width(&run.text, run.size_px) * scale[0].abs();
-        let fit = (limit / width.max(1.)).min(1.);
+        let width = shaped.width * scale[0].abs();
+        let fit = (limit / width.max(1.0)).min(1.0);
         let unscaled_axis_aligned = run.rotation.abs() < 1e-6
             && (scale[0] - 1.0).abs() < 1e-4
             && (scale[1] - 1.0).abs() < 1e-4;
         if unscaled_axis_aligned && fit < 0.999 {
-            // Rasterize fitted axis-aligned text at its final pixel size so long strings stay sharp.
-            return ((run.size_px * fit).max(1.0), [1.0, 1.0]);
+            let fitted_size = (run.size_px * fit).max(1.0);
+            let (fitted_style, fitted_spans, fitted_clusters) =
+                build_text_layout_inputs(run, fitted_size);
+            let fitted = layout_rich_text(
+                &run.text,
+                &fitted_style,
+                &fitted_spans,
+                &fitted_clusters,
+                &lookup,
+            );
+            return (fitted, [1.0, 1.0]);
         }
         scale = [scale[0] * fit, scale[1] * fit];
     }
-    (run.size_px, scale)
+    (shaped, scale)
 }
 
 fn create_default_gpu_font(

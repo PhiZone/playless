@@ -49,7 +49,11 @@ playless-render = { version = "0.1.0", path = "crates/playless-render" }
 playless-platform-headless = { version = "0.1.0", path = "crates/playless-platform-headless" }
 playless-mode-phigros = { version = "0.1.0", path = "crates/modes/playless-mode-phigros" }
 
-ab_glyph = "0.2.33"
+harfrust = { version = "0.16.2", default-features = false, features = ["std"] }
+swash = { version = "0.2.11", default-features = false, features = ["std", "scale", "render"] }
+unicode-bidi = { version = "0.3.18", default-features = false, features = ["std", "hardcoded-data"] }
+unicode-linebreak = "0.1.5"
+unicode-segmentation = "1.14.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 serde_yml = "0.0.13"

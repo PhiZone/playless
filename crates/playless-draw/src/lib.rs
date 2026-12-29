@@ -158,6 +158,120 @@ pub struct MeshDraw {
     pub indices: Vec<u32>,
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextDirection {
+    #[default]
+    Auto,
+    Ltr,
+    Rtl,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextWritingMode {
+    #[default]
+    Horizontal,
+    VerticalRl,
+    VerticalLr,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextOrientation {
+    #[default]
+    Mixed,
+    Upright,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextAlignMode {
+    #[default]
+    Start,
+    Center,
+    End,
+    Justify,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextWrap {
+    #[default]
+    Word,
+    Grapheme,
+    None,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextOverflow {
+    #[default]
+    Clip,
+    Ellipsis,
+    Visible,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct TextStroke {
+    pub color: [f32; 4],
+    pub width_px: f32,
+}
+
+/// Inline styled span covering 0-based extended grapheme clusters `[range[0], range[1])`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextSpan {
+    pub range: [usize; 2],
+    pub font: Option<FontId>,
+    pub fallback_fonts: Vec<FontId>,
+    pub size_px: Option<f32>,
+    pub tracking_px: Option<f32>,
+    pub color: Option<[f32; 4]>,
+    pub stroke: Option<TextStroke>,
+    pub language: Option<String>,
+    pub axes: Vec<([u8; 4], f32)>,
+    pub features: Vec<([u8; 4], u32)>,
+}
+
+/// Per-grapheme-cluster transform and color multiplier applied after shaping and layout.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct TextClusterTransform {
+    pub offset: [f32; 2],
+    pub rotation: f32,
+    pub scale: [f32; 2],
+    pub color_mul: [f32; 4],
+}
+
+impl Default for TextClusterTransform {
+    fn default() -> Self {
+        Self {
+            offset: [0.0, 0.0],
+            rotation: 0.0,
+            scale: [1.0, 1.0],
+            color_mul: [1.0, 1.0, 1.0, 1.0],
+        }
+    }
+}
+
+/// Optional rich typography configuration attached to [`TextDraw`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextTypography {
+    pub fallback_fonts: Vec<FontId>,
+    /// Unitless multiplier of `size_px` (`None` = font natural line metrics).
+    pub line_height: Option<f32>,
+    /// Extra inter-cluster advance in logical pixels (before `scale`).
+    pub tracking_px: f32,
+    pub direction: TextDirection,
+    pub writing_mode: TextWritingMode,
+    pub orientation: TextOrientation,
+    /// Optional logical alignment override (`Start`/`Center`/`End`/`Justify`).
+    pub align_mode: Option<TextAlignMode>,
+    pub language: Option<String>,
+    /// Optional layout box `[width_px, height_px]` for wrapping and overflow.
+    pub box_size: Option<[f32; 2]>,
+    pub wrap: TextWrap,
+    pub overflow: TextOverflow,
+    pub axes: Vec<([u8; 4], f32)>,
+    pub features: Vec<([u8; 4], u32)>,
+    pub stroke: Option<TextStroke>,
+    pub spans: Vec<TextSpan>,
+    pub cluster_transforms: Vec<TextClusterTransform>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextDraw {
     pub pos: [f32; 2],
@@ -170,8 +284,11 @@ pub struct TextDraw {
     pub font: FontId,
     pub rotation: f32,
     pub scale: [f32; 2],
+    /// Optional shrink-to-fit width limit (for HUD/UI labels; distinct from `typography.box_size`).
     pub max_width: Option<f32>,
     pub text: String,
+    /// Optional rich typography layout, shaping, vertical mode, stroke, and cluster animation payload.
+    pub typography: Option<Box<TextTypography>>,
 }
 
 impl TextDraw {
@@ -203,6 +320,7 @@ impl TextDraw {
             scale: [1.0, 1.0],
             max_width: None,
             text: text.into(),
+            typography: None,
         }
     }
 }
