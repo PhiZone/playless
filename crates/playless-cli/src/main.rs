@@ -33,6 +33,7 @@ fn print_usage() {
          playless-cli play-chart --chart <path> [--chart-id <id>] [--autoplay] [--challenge] [--rate <f64>] [--replay <path.pzr>] [--headless] [--disable-custom-shaders] [--respack <path>]\n  \
          playless-cli render-chart --chart <path> [--chart-id <id>] --time-ms <f64> --width <u32> --height <u32> --out <path.png> [--no-autoplay] [--challenge] [--disable-custom-shaders] [--transparent-bg] [--no-hud] [--respack <path>]\n  \
          playless-cli export-chart-video --chart <path> [--chart-id <id>] --out <path.mp4> [--fps <u32>] [--duration-secs <f64>] [--width <u32>] [--height <u32>] [--disable-custom-shaders] [--respack <path>]\n  \
+         playless-cli bench-chart --chart <path> [--chart-id <id>] [--mode cpu|gpu|readback] [--start-secs <f64>] [--duration-secs <f64>] [--fps <u32>] [--width <u32>] [--height <u32>] [--disable-custom-shaders] [--respack <path>] [--dump-dir <dir>] [--dump-every <u32>]\n  \
          playless-cli migrate-rpe --chart <path> [--extra <path>] [--out <chart.pzc.json>] [--pzp <out.pzp>] [--resize-max-texture <px>] [--compact] [--report <path.json>]\n  \
          playless-cli compare --a <png1> --b <png2> [--max-rmse <f64>]",
         playless_build_info::BUILD_STAMP,
@@ -253,7 +254,9 @@ impl WindowGpu {
 
 struct FfmpegExporter {
     child: std::process::Child,
-    stdin: Option<std::process::ChildStdin>,
+    frame_tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    recycle_rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    writer_thread: Option<std::thread::JoinHandle<Result<(), String>>>,
     temp_wav: PathBuf,
 }
 
@@ -294,32 +297,62 @@ impl FfmpegExporter {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("failed to spawn ffmpeg: {e}"))?;
-        let stdin = child
+        let mut stdin = child
             .stdin
             .take()
             .ok_or_else(|| "failed to open ffmpeg stdin".to_string())?;
+        let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+        let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(6);
+        let writer_thread = std::thread::Builder::new()
+            .name("playless-ffmpeg-writer".to_string())
+            .spawn(move || -> Result<(), String> {
+                let mut frame_idx = 0u64;
+                while let Ok(buf) = frame_rx.recv() {
+                    stdin
+                        .write_all(&buf)
+                        .map_err(|e| format!("failed writing frame {frame_idx} to ffmpeg: {e}"))?;
+                    frame_idx += 1;
+                    let _ = recycle_tx.try_send(buf);
+                }
+                Ok(())
+            })
+            .map_err(|e| format!("failed to spawn ffmpeg writer thread: {e}"))?;
         Ok(Self {
             child,
-            stdin: Some(stdin),
+            frame_tx: Some(frame_tx),
+            recycle_rx,
+            writer_thread: Some(writer_thread),
             temp_wav,
         })
     }
 
-    fn write_frame(&mut self, f: u32, rgba: &[u8]) -> Result<(), String> {
-        self.stdin
-            .as_mut()
-            .ok_or_else(|| "ffmpeg stdin is closed".to_string())?
-            .write_all(rgba)
-            .map_err(|e| format!("failed writing frame {f} to ffmpeg: {e}"))
+    fn take_recycled_buf(&self) -> Option<Vec<u8>> {
+        self.recycle_rx.try_recv().ok()
+    }
+
+    fn write_frame_owned(&mut self, f: u32, rgba: Vec<u8>) -> Result<(), String> {
+        self.frame_tx
+            .as_ref()
+            .ok_or_else(|| "ffmpeg writer channel is closed".to_string())?
+            .send(rgba)
+            .map_err(|e| format!("failed queuing frame {f} to ffmpeg writer: {e}"))
     }
 
     fn finish(mut self) -> Result<(), String> {
-        drop(self.stdin.take());
+        drop(self.frame_tx.take());
+        let writer_res = if let Some(handle) = self.writer_thread.take() {
+            handle
+                .join()
+                .map_err(|_| "ffmpeg writer thread panicked".to_string())?
+        } else {
+            Ok(())
+        };
         let output = self
             .child
             .wait_with_output()
             .map_err(|e| format!("failed waiting on ffmpeg: {e}"))?;
         let _ = fs::remove_file(&self.temp_wav);
+        writer_res?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(format!("ffmpeg exited with {}: {stderr}", output.status));
@@ -421,6 +454,7 @@ fn main() {
         "play-chart" => pzc_cli::cmd_play_chart(&args[1..]),
         "render-chart" => pzc_cli::cmd_render_chart(&args[1..]),
         "export-chart-video" => pzc_cli::cmd_export_chart_video(&args[1..]),
+        "bench-chart" => pzc_cli::cmd_bench_chart(&args[1..]),
         "migrate-rpe" => pzc_cli::cmd_migrate_rpe(&args[1..]),
         "-V" | "--version" | "version" => {
             println!("playless-cli {}", playless_build_info::BUILD_STAMP);

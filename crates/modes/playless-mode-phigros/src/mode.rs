@@ -23,7 +23,7 @@ use crate::judge::{
     RULE_REVISION, JudgeEngine, RuleSnapshot, RawContactSnapshot,
 };
 use crate::render::{
-    AssetBindings, FrameStats, RenderOptions, build_phigros_frame,
+    AssetBindings, FrameStats, RenderOptions, build_phigros_frame_with_scratch,
 };
 use crate::rules::{ChartFlip, DEFAULT_DPI, JudgementProfile};
 use crate::{INTRO_DURATION_SEC, OUTRO_DURATION_SEC};
@@ -64,6 +64,7 @@ pub struct PhigrosMode {
     external_autoplay_hitsounds: bool,
     pending_raw_snapshots: Vec<RawContactSnapshot>,
     content_hash: Option<[u8; 32]>,
+    eval_scratch: std::cell::RefCell<crate::pzc::SceneEvalScratch>,
 }
 
 impl PhigrosMode {
@@ -107,6 +108,7 @@ impl PhigrosMode {
             external_autoplay_hitsounds: false,
             pending_raw_snapshots: Vec::new(),
             content_hash: None,
+            eval_scratch: std::cell::RefCell::new(crate::pzc::SceneEvalScratch::default()),
         }
     }
 
@@ -464,14 +466,28 @@ impl PhigrosMode {
         ctx: &EvalContext,
         out: &mut FramePacket,
     ) -> Result<FrameStats, String> {
-        build_phigros_frame(
-            &self.compiled,
-            &self.judge,
-            ctx.music_time.as_nanos(),
-            ctx.viewport,
-            &self.config.render,
-            out,
-        )
+        if let Ok(mut scratch) = self.eval_scratch.try_borrow_mut() {
+            build_phigros_frame_with_scratch(
+                &self.compiled,
+                &self.judge,
+                ctx.music_time.as_nanos(),
+                ctx.viewport,
+                &self.config.render,
+                out,
+                &mut scratch,
+            )
+        } else {
+            let mut scratch = crate::pzc::SceneEvalScratch::default();
+            build_phigros_frame_with_scratch(
+                &self.compiled,
+                &self.judge,
+                ctx.music_time.as_nanos(),
+                ctx.viewport,
+                &self.config.render,
+                out,
+                &mut scratch,
+            )
+        }
     }
     /// Evaluates active video nodes at `music_time_ns` and returns `(asset_id, media_time_sec)`
     /// using each video node's pre-integrated `playback.speed` and optional `playback.progress`.
@@ -515,7 +531,7 @@ impl PhigrosMode {
                     stage: Some(stage),
                     viewport_aspect: 16.0 / 9.0,
                     rule_snap: &vis_snap,
-                    var_values: &vars,
+                    var_values: crate::pzc::VarLookup::Map(&vars),
                     node_poses: crate::pzc::compiler::PoseView::Ready(&poses),
                     self_idx: Some(idx),
                     parent_idx: cn.parent_idx,
@@ -688,14 +704,7 @@ impl GameMode for PhigrosMode {
     }
 
     fn build_frame(&self, ctx: &EvalContext, out: &mut FramePacket) {
-        let _ = build_phigros_frame(
-            &self.compiled,
-            &self.judge,
-            ctx.music_time.as_nanos(),
-            ctx.viewport,
-            &self.config.render,
-            out,
-        );
+        let _ = self.build_frame_with_stats(ctx, out);
         if let Some(region) = out
             .actions
             .iter_mut()
@@ -968,7 +977,7 @@ impl SceneInspectable for PhigrosMode {
                         stage: Some(stage),
                         viewport_aspect: vp[0] / vp[1],
                         rule_snap: &vis_snap,
-                        var_values: &vars,
+                        var_values: crate::pzc::VarLookup::Map(&vars),
                         node_poses: crate::pzc::compiler::PoseView::Ready(&poses),
                         self_idx: Some(idx),
                         parent_idx: cn.parent_idx,

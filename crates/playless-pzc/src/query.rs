@@ -386,7 +386,7 @@ impl CompiledProject {
                 stage: Some(stage),
                 viewport_aspect: vp_aspect,
                 rule_snap,
-                var_values: &vars,
+                var_values: crate::compiler::VarLookup::Map(&vars),
                 node_poses: PoseView::Ready(&poses),
                 self_idx,
                 parent_idx,

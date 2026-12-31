@@ -16,6 +16,34 @@ pub struct HeadlessRenderer {
     queue: wgpu::Queue,
     frame_renderer: FrameRenderer,
     report: AdapterReport,
+    cached_target: Option<CachedTarget>,
+    readback_ring: Option<ReadbackRing>,
+}
+
+struct CachedTarget {
+    width: u32,
+    height: u32,
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    staging: Option<(u32, wgpu::Buffer)>,
+}
+
+struct ReadbackSlot {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    staging: wgpu::Buffer,
+    in_flight: Option<(
+        Option<wgpu::SubmissionIndex>,
+        mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    )>,
+}
+
+struct ReadbackRing {
+    width: u32,
+    height: u32,
+    padded_bytes_per_row: u32,
+    slots: Vec<ReadbackSlot>,
+    cursor: usize,
 }
 
 impl HeadlessRenderer {
@@ -68,6 +96,8 @@ impl HeadlessRenderer {
             queue,
             frame_renderer,
             report,
+            cached_target: None,
+            readback_ring: None,
         })
     }
 
@@ -205,11 +235,27 @@ impl HeadlessRenderer {
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>, String> {
+        let mut rgba = Vec::new();
+        self.render_scene_rgba_into(scene, width, height, &mut rgba)?;
+        Ok(rgba)
+    }
+
+    /// Renders a `RenderScene` into a caller-provided RGBA8 buffer, reusing persistent GPU
+    /// target and staging buffers across calls with matching dimensions.
+    pub fn render_scene_rgba_into(
+        &mut self,
+        scene: &RenderScene,
+        width: u32,
+        height: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
         if width == 0 || height == 0 {
             return Err("width and height must be positive".to_string());
         }
 
-        let (texture, view) = self.create_target_texture(width, height, "headless_scene_target");
+        let target = ensure_cached_target(&self.device, &mut self.cached_target, width, height);
+        let (padded_bytes_per_row, staging) =
+            ensure_cached_staging(&self.device, &mut target.staging, width, height);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -221,14 +267,192 @@ impl HeadlessRenderer {
             &self.queue,
             &mut encoder,
             RenderTarget {
-                view: &view,
+                view: &target.view,
                 width,
                 height,
             },
             scene,
         );
 
-        self.submit_and_readback(encoder, &texture, width, height)
+        encode_texture_readback(
+            &mut encoder,
+            &target.texture,
+            staging,
+            width,
+            height,
+            padded_bytes_per_row,
+        );
+
+        let sub_idx = self.queue.submit(Some(encoder.finish()));
+        let slice = staging.slice(..);
+        let (tx, rx) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: sub_idx,
+                timeout: None,
+            })
+            .map_err(|e| format!("device poll failed: {e:?}"))?;
+        rx.recv()
+            .map_err(|e| format!("map_async channel error: {e}"))?
+            .map_err(|e| format!("map_async failed: {e:?}"))?;
+
+        copy_mapped_rgba(staging, width, height, padded_bytes_per_row, out)?;
+        staging.unmap();
+        Ok(())
+    }
+
+    /// Initializes a multi-buffered asynchronous GPU readback ring for high-throughput
+    /// sequential frame rendering (e.g., offline video export).
+    pub fn begin_pipelined_readback(
+        &mut self,
+        width: u32,
+        height: u32,
+        depth: usize,
+    ) -> Result<(), String> {
+        if width == 0 || height == 0 {
+            return Err("width and height must be positive".to_string());
+        }
+        let depth = depth.clamp(1, 4);
+        let reusable = self.readback_ring.as_ref().is_some_and(|r| {
+            r.width == width
+                && r.height == height
+                && r.slots.len() == depth
+                && r.slots.iter().all(|s| s.in_flight.is_none())
+        });
+        if reusable {
+            if let Some(r) = self.readback_ring.as_mut() {
+                r.cursor = 0;
+            }
+            return Ok(());
+        }
+
+        let padded_bytes_per_row = padded_row_bytes(width);
+        let staging_size = (padded_bytes_per_row as u64) * (height as u64);
+        let mut slots = Vec::with_capacity(depth);
+        for _ in 0..depth {
+            let (texture, view) =
+                create_target_texture_on(&self.device, width, height, "headless_ring_target");
+            let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("headless_ring_staging"),
+                size: staging_size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            slots.push(ReadbackSlot {
+                texture,
+                view,
+                staging,
+                in_flight: None,
+            });
+        }
+        self.readback_ring = Some(ReadbackRing {
+            width,
+            height,
+            padded_bytes_per_row,
+            slots,
+            cursor: 0,
+        });
+        Ok(())
+    }
+
+    /// Submits `scene` to the next slot in the pipelined readback ring. When the ring is full,
+    /// waits only for the oldest in-flight slot and returns its tightly packed RGBA8 pixels
+    /// (reusing `reuse_rgba` when supplied).
+    pub fn submit_pipelined_frame(
+        &mut self,
+        scene: &RenderScene,
+        reuse_rgba: Option<Vec<u8>>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let ring = self
+            .readback_ring
+            .as_mut()
+            .ok_or_else(|| "begin_pipelined_readback must be called first".to_string())?;
+        let idx = ring.cursor;
+        let width = ring.width;
+        let height = ring.height;
+        let padded = ring.padded_bytes_per_row;
+        let slot = &mut ring.slots[idx];
+
+        let mut completed = None;
+        if let Some((sub_idx, rx)) = slot.in_flight.take() {
+            let mut buf = reuse_rgba.unwrap_or_default();
+            wait_and_copy_slot(&self.device, &slot.staging, sub_idx, rx, width, height, padded, &mut buf)?;
+            completed = Some(buf);
+        }
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("headless_ring_encoder"),
+            });
+        self.frame_renderer.render_scene(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            RenderTarget {
+                view: &slot.view,
+                width,
+                height,
+            },
+            scene,
+        );
+        encode_texture_readback(
+            &mut encoder,
+            &slot.texture,
+            &slot.staging,
+            width,
+            height,
+            padded,
+        );
+        let sub_idx = self.queue.submit(Some(encoder.finish()));
+        let (tx, rx) = mpsc::channel();
+        slot.staging.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        slot.in_flight = Some((sub_idx, rx));
+        // Kick driver progress without blocking so GPU starts immediately.
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        ring.cursor = (idx + 1) % ring.slots.len();
+        Ok(completed)
+    }
+
+    /// Drains the next oldest in-flight frame in FIFO submission order, returning `Ok(None)`
+    /// once all submitted frames have been retrieved.
+    pub fn pop_pipelined_frame(
+        &mut self,
+        reuse_rgba: Option<Vec<u8>>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let Some(ring) = self.readback_ring.as_mut() else {
+            return Ok(None);
+        };
+        let n = ring.slots.len();
+        let width = ring.width;
+        let height = ring.height;
+        let padded = ring.padded_bytes_per_row;
+        for step in 0..n {
+            let idx = (ring.cursor + step) % n;
+            let slot = &mut ring.slots[idx];
+            if let Some((sub_idx, rx)) = slot.in_flight.take() {
+                let mut buf = reuse_rgba.unwrap_or_default();
+                wait_and_copy_slot(
+                    &self.device,
+                    &slot.staging,
+                    sub_idx,
+                    rx,
+                    width,
+                    height,
+                    padded,
+                    &mut buf,
+                )?;
+                ring.cursor = (idx + 1) % n;
+                return Ok(Some(buf));
+            }
+        }
+        ring.cursor = 0;
+        Ok(None)
     }
 
     /// Measures average GPU frame duration in milliseconds without CPU pixel readback.
@@ -299,104 +523,211 @@ impl HeadlessRenderer {
         Ok(elapsed_ms / iters.max(1) as f64)
     }
 
+    /// Renders a single `RenderScene` offscreen and waits for GPU completion without CPU readback.
+    pub fn render_scene_offscreen(
+        &mut self,
+        scene: &RenderScene,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        if width == 0 || height == 0 {
+            return Err("width and height must be positive".to_string());
+        }
+        let target = ensure_cached_target(&self.device, &mut self.cached_target, width, height);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("headless_offscreen_encoder"),
+            });
+        self.frame_renderer.render_scene(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            RenderTarget {
+                view: &target.view,
+                width,
+                height,
+            },
+            scene,
+        );
+        let sub_idx = self.queue.submit(Some(encoder.finish()));
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: sub_idx,
+                timeout: None,
+            })
+            .map_err(|e| format!("offscreen poll failed: {e:?}"))?;
+        Ok(())
+    }
+
     fn create_target_texture(
         &self,
         width: u32,
         height: u32,
         label: &str,
     ) -> (wgpu::Texture, wgpu::TextureView) {
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: HEADLESS_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        (texture, view)
+        create_target_texture_on(&self.device, width, height, label)
     }
+}
 
-    fn submit_and_readback(
-        &self,
-        mut encoder: wgpu::CommandEncoder,
-        texture: &wgpu::Texture,
-        width: u32,
-        height: u32,
-    ) -> Result<Vec<u8>, String> {
-        let bytes_per_pixel = 4u32;
-        let unpadded_bytes_per_row = width * bytes_per_pixel;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
+fn padded_row_bytes(width: u32) -> u32 {
+    let unpadded = width * 4;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    unpadded.div_ceil(align) * align
+}
 
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("headless_readback"),
-            size: (padded_bytes_per_row as u64) * (height as u64),
+fn create_target_texture_on(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    label: &str,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: HEADLESS_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
+}
+
+fn ensure_cached_target<'a>(
+    device: &wgpu::Device,
+    slot: &'a mut Option<CachedTarget>,
+    width: u32,
+    height: u32,
+) -> &'a mut CachedTarget {
+    let needs_new = slot
+        .as_ref()
+        .is_none_or(|t| t.width != width || t.height != height);
+    if needs_new {
+        let (texture, view) =
+            create_target_texture_on(device, width, height, "headless_cached_target");
+        *slot = Some(CachedTarget {
+            width,
+            height,
+            texture,
+            view,
+            staging: None,
+        });
+    }
+    slot.as_mut().expect("cached target initialized")
+}
+
+fn ensure_cached_staging<'a>(
+    device: &wgpu::Device,
+    staging: &'a mut Option<(u32, wgpu::Buffer)>,
+    width: u32,
+    height: u32,
+) -> (u32, &'a wgpu::Buffer) {
+    let padded = padded_row_bytes(width);
+    if staging.is_none() {
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("headless_cached_readback"),
+            size: (padded as u64) * (height as u64),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
+        *staging = Some((padded, buf));
+    }
+    let (p, b) = staging.as_ref().expect("cached staging initialized");
+    (*p, b)
+}
 
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
+fn encode_texture_readback(
+    encoder: &mut wgpu::CommandEncoder,
+    texture: &wgpu::Texture,
+    staging: &wgpu::Buffer,
+    width: u32,
+    height: u32,
+    padded_bytes_per_row: u32,
+) {
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_bytes_per_row),
+                rows_per_image: Some(height),
             },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &staging,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_bytes_per_row),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+}
 
-        self.queue.submit(Some(encoder.finish()));
-
-        let slice = staging.slice(..);
-        let (tx, rx) = mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
-        });
-        self.device
+#[allow(clippy::too_many_arguments)]
+fn wait_and_copy_slot(
+    device: &wgpu::Device,
+    staging: &wgpu::Buffer,
+    sub_idx: Option<wgpu::SubmissionIndex>,
+    rx: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    width: u32,
+    height: u32,
+    padded_bytes_per_row: u32,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if rx.try_recv().is_err() {
+        device
             .poll(wgpu::PollType::Wait {
-                submission_index: None,
+                submission_index: sub_idx,
                 timeout: None,
             })
             .map_err(|e| format!("device poll failed: {e:?}"))?;
         rx.recv()
             .map_err(|e| format!("map_async channel error: {e}"))?
             .map_err(|e| format!("map_async failed: {e:?}"))?;
-
-        let mapped = slice
-            .get_mapped_range()
-            .map_err(|e| format!("get_mapped_range failed: {e}"))?;
-        let mut rgba = vec![0u8; (unpadded_bytes_per_row as usize) * (height as usize)];
-        for row in 0..height as usize {
-            let src_start = row * padded_bytes_per_row as usize;
-            let dst_start = row * unpadded_bytes_per_row as usize;
-            rgba[dst_start..dst_start + unpadded_bytes_per_row as usize]
-                .copy_from_slice(&mapped[src_start..src_start + unpadded_bytes_per_row as usize]);
-        }
-        drop(mapped);
-        staging.unmap();
-
-        Ok(rgba)
     }
+    copy_mapped_rgba(staging, width, height, padded_bytes_per_row, out)?;
+    staging.unmap();
+    Ok(())
+}
+
+fn copy_mapped_rgba(
+    staging: &wgpu::Buffer,
+    width: u32,
+    height: u32,
+    padded_bytes_per_row: u32,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    let unpadded = (width as usize) * 4;
+    let total = unpadded * (height as usize);
+    out.resize(total, 0);
+    let slice = staging.slice(..);
+    let mapped = slice
+        .get_mapped_range()
+        .map_err(|e| format!("get_mapped_range failed: {e}"))?;
+    if padded_bytes_per_row as usize == unpadded {
+        out.copy_from_slice(&mapped[..total]);
+    } else {
+        let padded = padded_bytes_per_row as usize;
+        for row in 0..height as usize {
+            let src_start = row * padded;
+            let dst_start = row * unpadded;
+            out[dst_start..dst_start + unpadded]
+                .copy_from_slice(&mapped[src_start..src_start + unpadded]);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

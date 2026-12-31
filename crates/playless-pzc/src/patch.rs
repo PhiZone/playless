@@ -624,6 +624,9 @@ impl CompiledProject {
                     until_ns,
                     until_beat_f64,
                     scroll_id: scroll.clone(),
+                    scroll_idx: scroll
+                        .as_deref()
+                        .and_then(|sid| self.scroll_index.get(sid).copied()),
                     at_scroll_pos,
                     until_scroll_pos,
                     playable: *playable,
@@ -645,6 +648,7 @@ impl CompiledProject {
 
         for (idx, cn) in recompiled {
             self.nodes[idx] = cn;
+            self.resolve_fast_patched_node(idx);
         }
         Ok(())
     }

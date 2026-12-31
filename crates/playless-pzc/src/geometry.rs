@@ -171,7 +171,7 @@ impl Mat2D {
 // ============================================================================
 
 /// Evaluated logical stage and output viewport mapping at a specific instant.
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct StageLayout {
     pub output_px: [f64; 2],
     pub design_du: [f64; 2],

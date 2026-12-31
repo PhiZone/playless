@@ -163,6 +163,25 @@ pub enum BinaryOp {
     Or,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedPath {
+    Beat,
+    Second,
+    DeltaBeat,
+    Distance,
+    Index,
+    Progress,
+    BaseScore,
+    ChartScore,
+    AutoProgress,
+    Viewport,
+    StageWidth,
+    StageHeight,
+    ModeComboTint,
+    Var(usize),
+    VarSwizzle(usize, u8), // 0 = x, 1 = y
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExprAst {
     Int(i64),
@@ -171,6 +190,7 @@ pub enum ExprAst {
     Text(String),
     Grade(JudgeGrade),
     Path(Vec<String>),
+    Resolved(ResolvedPath),
     FieldAccess {
         base: Box<ExprAst>,
         field: String,
@@ -188,6 +208,77 @@ pub enum ExprAst {
         lhs: Box<ExprAst>,
         rhs: Box<ExprAst>,
     },
+}
+
+impl ExprAst {
+    /// Rewrites statically known path roots and `vars.<id>` lookups into integer-indexed
+    /// [`ExprAst::Resolved`] nodes to eliminate per-frame string comparisons and map lookups.
+    pub fn resolve_paths(&mut self, var_index: &std::collections::HashMap<String, usize>) {
+        match self {
+            Self::Path(segs) => {
+                if let Some(rp) = try_resolve_path_segs(segs, var_index) {
+                    *self = Self::Resolved(rp);
+                }
+            }
+            Self::FieldAccess { base, .. } => base.resolve_paths(var_index),
+            Self::Call { args, .. } => {
+                for a in args {
+                    a.resolve_paths(var_index);
+                }
+            }
+            Self::Unary { rhs, .. } => rhs.resolve_paths(var_index),
+            Self::Binary { lhs, rhs, .. } => {
+                lhs.resolve_paths(var_index);
+                rhs.resolve_paths(var_index);
+            }
+            Self::Int(_)
+            | Self::Number(_)
+            | Self::Bool(_)
+            | Self::Text(_)
+            | Self::Grade(_)
+            | Self::Resolved(_) => {}
+        }
+    }
+}
+
+fn try_resolve_path_segs(
+    segs: &[String],
+    var_index: &std::collections::HashMap<String, usize>,
+) -> Option<ResolvedPath> {
+    match segs {
+        [s] => match s.as_str() {
+            "beat" => Some(ResolvedPath::Beat),
+            "second" => Some(ResolvedPath::Second),
+            "deltaBeat" => Some(ResolvedPath::DeltaBeat),
+            "distance" => Some(ResolvedPath::Distance),
+            "index" => Some(ResolvedPath::Index),
+            "progress" => Some(ResolvedPath::Progress),
+            "baseScore" => Some(ResolvedPath::BaseScore),
+            "chartScore" => Some(ResolvedPath::ChartScore),
+            "autoProgress" => Some(ResolvedPath::AutoProgress),
+            "viewport" => Some(ResolvedPath::Viewport),
+            _ => None,
+        },
+        [a, b] => match (a.as_str(), b.as_str()) {
+            ("stage", "width") => Some(ResolvedPath::StageWidth),
+            ("stage", "height") => Some(ResolvedPath::StageHeight),
+            ("mode", "comboTint") => Some(ResolvedPath::ModeComboTint),
+            ("vars", name) => var_index.get(name).copied().map(ResolvedPath::Var),
+            _ => None,
+        },
+        [a, b, c] if a == "vars" => {
+            let sw = match c.as_str() {
+                "x" => 0u8,
+                "y" => 1u8,
+                _ => return None,
+            };
+            var_index
+                .get(b)
+                .copied()
+                .map(|idx| ResolvedPath::VarSwizzle(idx, sw))
+        }
+        _ => None,
+    }
 }
 
 /// Static dependency summary collected from a parsed expression.
@@ -286,6 +377,22 @@ impl ExprDeps {
                 Ok(())
             }
             ExprAst::Path(segs) => self.visit_path(segs),
+            ExprAst::Resolved(rp) => {
+                match rp {
+                    ResolvedPath::StageWidth | ResolvedPath::StageHeight => self.uses_stage = true,
+                    ResolvedPath::Viewport => self.uses_viewport = true,
+                    ResolvedPath::BaseScore => self.uses_base_score = true,
+                    ResolvedPath::ChartScore => self.uses_chart_score = true,
+                    ResolvedPath::AutoProgress => self.uses_auto_progress = true,
+                    ResolvedPath::ModeComboTint => self.uses_combo_tint = true,
+                    ResolvedPath::DeltaBeat
+                    | ResolvedPath::Distance
+                    | ResolvedPath::Index
+                    | ResolvedPath::Progress => self.uses_target_vars = true,
+                    _ => {}
+                }
+                Ok(())
+            }
             ExprAst::FieldAccess { base, field } => {
                 if field != "x" && field != "y" {
                     return Err(format!("unknown member `.{field}` on expression result"));
@@ -1281,11 +1388,201 @@ impl ExprParser {
 /// Callback trait allowing expression evaluation against compiled project state.
 pub trait ExprEnv {
     fn resolve_path(&self, segs: &[String]) -> Result<ExprValue, String>;
+    fn resolve_fast(&self, path: ResolvedPath) -> Result<ExprValue, String> {
+        let _ = path;
+        Err("fast path resolution unsupported in this context".to_string())
+    }
+    fn resolve_fast_f64(&self, path: ResolvedPath) -> Result<f64, String> {
+        self.resolve_fast(path)?.as_number()
+    }
     fn resolve_path_shape(&self, shape_name: &str) -> Result<Arc<EvalPath>, String>;
 }
 
 pub fn eval_expr(expr: &ExprAst, env: &dyn ExprEnv) -> Result<ExprValue, String> {
     eval_expr_inner(expr, env, 0)
+}
+
+/// Fast scalar evaluator for expressions expected to yield a numeric (`f64`) value.
+/// Avoids constructing 56-byte [`ExprValue`]s and heap allocations for common arithmetic,
+/// variable lookups, and math builtins while preserving exact validation semantics.
+pub fn eval_expr_f64(expr: &ExprAst, env: &dyn ExprEnv) -> Result<f64, String> {
+    eval_expr_f64_inner(expr, env, 0)
+}
+
+/// Fast boolean evaluator for expressions expected to yield a `bool` value.
+/// Short-circuits `&&`/`||` and evaluates scalar comparisons directly on `f64` values.
+pub fn eval_expr_bool(expr: &ExprAst, env: &dyn ExprEnv) -> Result<bool, String> {
+    eval_expr_bool_inner(expr, env, 0)
+}
+
+fn eval_expr_f64_inner(expr: &ExprAst, env: &dyn ExprEnv, depth: usize) -> Result<f64, String> {
+    if depth > MAX_EVAL_DEPTH {
+        return Err("expression evaluation depth limit exceeded".to_string());
+    }
+    match expr {
+        ExprAst::Number(f) => {
+            if !f.is_finite() {
+                return Err("non-finite number".to_string());
+            }
+            Ok(*f)
+        }
+        ExprAst::Int(n) => {
+            if *n < SAFE_INT_MIN || *n > SAFE_INT_MAX {
+                return Err(format!("integer {n} out of safe range"));
+            }
+            Ok(*n as f64)
+        }
+        ExprAst::Resolved(rp) => env.resolve_fast_f64(*rp),
+        ExprAst::Unary {
+            op: UnaryOp::Neg,
+            rhs,
+        } => {
+            let v = eval_expr_f64_inner(rhs, env, depth + 1)?;
+            Ok(-v)
+        }
+        ExprAst::Binary { op, lhs, rhs } => match op {
+            BinaryOp::Add => {
+                let a = eval_expr_f64_inner(lhs, env, depth + 1)?;
+                let b = eval_expr_f64_inner(rhs, env, depth + 1)?;
+                check_finite(a + b)
+            }
+            BinaryOp::Sub => {
+                let a = eval_expr_f64_inner(lhs, env, depth + 1)?;
+                let b = eval_expr_f64_inner(rhs, env, depth + 1)?;
+                check_finite(a - b)
+            }
+            BinaryOp::Mul => {
+                let a = eval_expr_f64_inner(lhs, env, depth + 1)?;
+                let b = eval_expr_f64_inner(rhs, env, depth + 1)?;
+                check_finite(a * b)
+            }
+            BinaryOp::Div => {
+                let a = eval_expr_f64_inner(lhs, env, depth + 1)?;
+                let b = eval_expr_f64_inner(rhs, env, depth + 1)?;
+                if b == 0.0 {
+                    return Err("division by zero".to_string());
+                }
+                check_finite(a / b)
+            }
+            _ => eval_expr_inner(expr, env, depth)?.as_number(),
+        },
+        ExprAst::Call { name, args } => match name.as_str() {
+            "if" if args.len() == 3 => {
+                if eval_expr_bool_inner(&args[0], env, depth + 1)? {
+                    eval_expr_f64_inner(&args[1], env, depth + 1)
+                } else {
+                    eval_expr_f64_inner(&args[2], env, depth + 1)
+                }
+            }
+            "clamp" if args.len() == 3 => {
+                let x = eval_expr_f64_inner(&args[0], env, depth + 1)?;
+                let lo = eval_expr_f64_inner(&args[1], env, depth + 1)?;
+                let hi = eval_expr_f64_inner(&args[2], env, depth + 1)?;
+                if lo > hi {
+                    return Err(format!("clamp requires lo <= hi, got [{lo}, {hi}]"));
+                }
+                Ok(x.clamp(lo, hi))
+            }
+            "abs" if args.len() == 1 => Ok(eval_expr_f64_inner(&args[0], env, depth + 1)?.abs()),
+            "min" if args.len() == 2 => {
+                let a = eval_expr_f64_inner(&args[0], env, depth + 1)?;
+                let b = eval_expr_f64_inner(&args[1], env, depth + 1)?;
+                Ok(a.min(b))
+            }
+            "max" if args.len() == 2 => {
+                let a = eval_expr_f64_inner(&args[0], env, depth + 1)?;
+                let b = eval_expr_f64_inner(&args[1], env, depth + 1)?;
+                Ok(a.max(b))
+            }
+            "lerp" if args.len() == 3 => {
+                let a = eval_expr_f64_inner(&args[0], env, depth + 1)?;
+                let b = eval_expr_f64_inner(&args[1], env, depth + 1)?;
+                let u = eval_expr_f64_inner(&args[2], env, depth + 1)?;
+                check_finite(a + (b - a) * u)
+            }
+            "smoothstep" if args.len() == 3 => {
+                let lo = eval_expr_f64_inner(&args[0], env, depth + 1)?;
+                let hi = eval_expr_f64_inner(&args[1], env, depth + 1)?;
+                let x = eval_expr_f64_inner(&args[2], env, depth + 1)?;
+                if lo >= hi {
+                    return Err(format!("smoothstep requires lo < hi, got [{lo}, {hi}]"));
+                }
+                let u = ((x - lo) / (hi - lo)).clamp(0.0, 1.0);
+                Ok(u * u * (3.0 - 2.0 * u))
+            }
+            "sinTurns" if args.len() == 1 => {
+                let t = eval_expr_f64_inner(&args[0], env, depth + 1)?;
+                Ok((t * std::f64::consts::TAU).sin())
+            }
+            "cosTurns" if args.len() == 1 => {
+                let t = eval_expr_f64_inner(&args[0], env, depth + 1)?;
+                Ok((t * std::f64::consts::TAU).cos())
+            }
+            "tanTurns" if args.len() == 1 => {
+                let t = eval_expr_f64_inner(&args[0], env, depth + 1)?;
+                let rad = t * std::f64::consts::TAU;
+                let c = rad.cos();
+                if c.abs() < 1e-12 {
+                    return Err(format!("tanTurns({t}) undefined at odd quarter-turn"));
+                }
+                check_finite(rad.sin() / c)
+            }
+            _ => eval_expr_inner(expr, env, depth)?.as_number(),
+        },
+        _ => eval_expr_inner(expr, env, depth)?.as_number(),
+    }
+}
+
+fn eval_expr_bool_inner(expr: &ExprAst, env: &dyn ExprEnv, depth: usize) -> Result<bool, String> {
+    if depth > MAX_EVAL_DEPTH {
+        return Err("expression evaluation depth limit exceeded".to_string());
+    }
+    match expr {
+        ExprAst::Bool(b) => Ok(*b),
+        ExprAst::Unary {
+            op: UnaryOp::Not,
+            rhs,
+        } => Ok(!eval_expr_bool_inner(rhs, env, depth + 1)?),
+        ExprAst::Binary { op, lhs, rhs } => match op {
+            BinaryOp::And => {
+                if !eval_expr_bool_inner(lhs, env, depth + 1)? {
+                    return Ok(false);
+                }
+                eval_expr_bool_inner(rhs, env, depth + 1)
+            }
+            BinaryOp::Or => {
+                if eval_expr_bool_inner(lhs, env, depth + 1)? {
+                    return Ok(true);
+                }
+                eval_expr_bool_inner(rhs, env, depth + 1)
+            }
+            BinaryOp::Lt => Ok(
+                eval_expr_f64_inner(lhs, env, depth + 1)?
+                    < eval_expr_f64_inner(rhs, env, depth + 1)?,
+            ),
+            BinaryOp::Le => Ok(
+                eval_expr_f64_inner(lhs, env, depth + 1)?
+                    <= eval_expr_f64_inner(rhs, env, depth + 1)?,
+            ),
+            BinaryOp::Gt => Ok(
+                eval_expr_f64_inner(lhs, env, depth + 1)?
+                    > eval_expr_f64_inner(rhs, env, depth + 1)?,
+            ),
+            BinaryOp::Ge => Ok(
+                eval_expr_f64_inner(lhs, env, depth + 1)?
+                    >= eval_expr_f64_inner(rhs, env, depth + 1)?,
+            ),
+            _ => eval_expr_inner(expr, env, depth)?.as_bool(),
+        },
+        ExprAst::Call { name, args } if name == "if" && args.len() == 3 => {
+            if eval_expr_bool_inner(&args[0], env, depth + 1)? {
+                eval_expr_bool_inner(&args[1], env, depth + 1)
+            } else {
+                eval_expr_bool_inner(&args[2], env, depth + 1)
+            }
+        }
+        _ => eval_expr_inner(expr, env, depth)?.as_bool(),
+    }
 }
 
 const MAX_EVAL_DEPTH: usize = 128;
@@ -1311,6 +1608,7 @@ fn eval_expr_inner(expr: &ExprAst, env: &dyn ExprEnv, depth: usize) -> Result<Ex
         ExprAst::Text(s) => Ok(ExprValue::Text(s.clone())),
         ExprAst::Grade(g) => Ok(ExprValue::Grade(g.clone())),
         ExprAst::Path(segs) => env.resolve_path(segs),
+        ExprAst::Resolved(rp) => env.resolve_fast(*rp),
         ExprAst::FieldAccess { base, field } => {
             let v = eval_expr_inner(base, env, depth + 1)?;
             let vec = v.as_vec2()?;
@@ -1562,132 +1860,141 @@ fn eval_call(
         };
     }
 
-    let mut vals = Vec::with_capacity(args.len());
-    for a in args {
-        vals.push(eval_expr_inner(a, env, depth)?);
-    }
-
+    // Evaluate fixed-arity builtins on the stack without allocating a `Vec<ExprValue>`.
     match name {
-        "vec2" => Ok(ExprValue::Vec2([
-            check_finite(vals[0].as_number()?)?,
-            check_finite(vals[1].as_number()?)?,
-        ])),
-        "abs" => match vals[0] {
-            ExprValue::Int(i) => Ok(ExprValue::Int(check_safe_int(i.abs())?)),
-            _ => Ok(ExprValue::Number(vals[0].as_number()?.abs())),
-        },
-        "min" => match (&vals[0], &vals[1]) {
-            (ExprValue::Int(a), ExprValue::Int(b)) => Ok(ExprValue::Int((*a).min(*b))),
-            _ => Ok(ExprValue::Number(
-                vals[0].as_number()?.min(vals[1].as_number()?),
-            )),
-        },
-        "max" => match (&vals[0], &vals[1]) {
-            (ExprValue::Int(a), ExprValue::Int(b)) => Ok(ExprValue::Int((*a).max(*b))),
-            _ => Ok(ExprValue::Number(
-                vals[0].as_number()?.max(vals[1].as_number()?),
-            )),
-        },
+        "vec2" => {
+            let x = eval_expr_f64_inner(&args[0], env, depth)?;
+            let y = eval_expr_f64_inner(&args[1], env, depth)?;
+            return Ok(ExprValue::Vec2([check_finite(x)?, check_finite(y)?]));
+        }
+        "abs" => {
+            let v = eval_expr_inner(&args[0], env, depth)?;
+            return match v {
+                ExprValue::Int(i) => Ok(ExprValue::Int(check_safe_int(i.abs())?)),
+                _ => Ok(ExprValue::Number(v.as_number()?.abs())),
+            };
+        }
+        "min" => {
+            let a = eval_expr_inner(&args[0], env, depth)?;
+            let b = eval_expr_inner(&args[1], env, depth)?;
+            return match (&a, &b) {
+                (ExprValue::Int(x), ExprValue::Int(y)) => Ok(ExprValue::Int((*x).min(*y))),
+                _ => Ok(ExprValue::Number(a.as_number()?.min(b.as_number()?))),
+            };
+        }
+        "max" => {
+            let a = eval_expr_inner(&args[0], env, depth)?;
+            let b = eval_expr_inner(&args[1], env, depth)?;
+            return match (&a, &b) {
+                (ExprValue::Int(x), ExprValue::Int(y)) => Ok(ExprValue::Int((*x).max(*y))),
+                _ => Ok(ExprValue::Number(a.as_number()?.max(b.as_number()?))),
+            };
+        }
         "clamp" => {
-            let x = vals[0].as_number()?;
-            let lo = vals[1].as_number()?;
-            let hi = vals[2].as_number()?;
+            let x = eval_expr_f64_inner(&args[0], env, depth)?;
+            let lo = eval_expr_f64_inner(&args[1], env, depth)?;
+            let hi = eval_expr_f64_inner(&args[2], env, depth)?;
             if lo > hi {
                 return Err(format!("clamp requires lo <= hi, got [{lo}, {hi}]"));
             }
-            Ok(ExprValue::Number(x.clamp(lo, hi)))
+            return Ok(ExprValue::Number(x.clamp(lo, hi)));
         }
         "lerp" => {
-            let u = vals[2].as_number()?;
-            match (&vals[0], &vals[1]) {
-                (ExprValue::Vec2(a), ExprValue::Vec2(b)) => Ok(ExprValue::Vec2([
-                    check_finite(a[0] + (b[0] - a[0]) * u)?,
-                    check_finite(a[1] + (b[1] - a[1]) * u)?,
+            let a = eval_expr_inner(&args[0], env, depth)?;
+            let b = eval_expr_inner(&args[1], env, depth)?;
+            let u = eval_expr_f64_inner(&args[2], env, depth)?;
+            return match (&a, &b) {
+                (ExprValue::Vec2(av), ExprValue::Vec2(bv)) => Ok(ExprValue::Vec2([
+                    check_finite(av[0] + (bv[0] - av[0]) * u)?,
+                    check_finite(av[1] + (bv[1] - av[1]) * u)?,
                 ])),
-                (ExprValue::Color(a), ExprValue::Color(b)) => Ok(ExprValue::Color(LinearColor {
-                    r: check_finite(a.r + (b.r - a.r) * u)?,
-                    g: check_finite(a.g + (b.g - a.g) * u)?,
-                    b: check_finite(a.b + (b.b - a.b) * u)?,
-                    a: check_finite(a.a + (b.a - a.a) * u)?,
+                (ExprValue::Color(ac), ExprValue::Color(bc)) => Ok(ExprValue::Color(LinearColor {
+                    r: check_finite(ac.r + (bc.r - ac.r) * u)?,
+                    g: check_finite(ac.g + (bc.g - ac.g) * u)?,
+                    b: check_finite(ac.b + (bc.b - ac.b) * u)?,
+                    a: check_finite(ac.a + (bc.a - ac.a) * u)?,
                 })),
                 _ => {
-                    let a = vals[0].as_number()?;
-                    let b = vals[1].as_number()?;
-                    Ok(ExprValue::Number(check_finite(a + (b - a) * u)?))
+                    let av = a.as_number()?;
+                    let bv = b.as_number()?;
+                    Ok(ExprValue::Number(check_finite(av + (bv - av) * u)?))
                 }
-            }
+            };
         }
         "smoothstep" => {
-            let lo = vals[0].as_number()?;
-            let hi = vals[1].as_number()?;
-            let x = vals[2].as_number()?;
+            let lo = eval_expr_f64_inner(&args[0], env, depth)?;
+            let hi = eval_expr_f64_inner(&args[1], env, depth)?;
+            let x = eval_expr_f64_inner(&args[2], env, depth)?;
             if lo >= hi {
                 return Err(format!("smoothstep requires lo < hi, got [{lo}, {hi}]"));
             }
             let u = ((x - lo) / (hi - lo)).clamp(0.0, 1.0);
-            Ok(ExprValue::Number(u * u * (3.0 - 2.0 * u)))
+            return Ok(ExprValue::Number(u * u * (3.0 - 2.0 * u)));
         }
         "sinTurns" => {
-            let t = vals[0].as_number()?;
-            Ok(ExprValue::Number((t * std::f64::consts::TAU).sin()))
+            let t = eval_expr_f64_inner(&args[0], env, depth)?;
+            return Ok(ExprValue::Number((t * std::f64::consts::TAU).sin()));
         }
         "cosTurns" => {
-            let t = vals[0].as_number()?;
-            Ok(ExprValue::Number((t * std::f64::consts::TAU).cos()))
+            let t = eval_expr_f64_inner(&args[0], env, depth)?;
+            return Ok(ExprValue::Number((t * std::f64::consts::TAU).cos()));
         }
         "tanTurns" => {
-            let t = vals[0].as_number()?;
+            let t = eval_expr_f64_inner(&args[0], env, depth)?;
             let rad = t * std::f64::consts::TAU;
             let c = rad.cos();
             if c.abs() < 1e-12 {
                 return Err(format!("tanTurns({t}) undefined at odd quarter-turn"));
             }
-            Ok(ExprValue::Number(check_finite(rad.sin() / c)?))
+            return Ok(ExprValue::Number(check_finite(rad.sin() / c)?));
         }
         "formatInt" => {
-            let n = vals[0].as_int()?;
-            Ok(ExprValue::Text(n.to_string()))
+            let n = eval_expr_inner(&args[0], env, depth)?.as_int()?;
+            return Ok(ExprValue::Text(n.to_string()));
         }
         "formatFixed" => {
-            let x = vals[0].as_number()?;
-            let d = vals[1].as_int()?;
+            let x = eval_expr_f64_inner(&args[0], env, depth)?;
+            let d = eval_expr_inner(&args[1], env, depth)?.as_int()?;
             if !(0..=6).contains(&d) {
                 return Err(format!(
                     "formatFixed(x, digits) requires digits in [0, 6], got {d}"
                 ));
             }
             let prec = d as usize;
-            Ok(ExprValue::Text(format!("{x:.prec$}")))
+            return Ok(ExprValue::Text(format!("{x:.prec$}")));
         }
         "sliceChars" => {
-            let s = vals[0].as_text()?;
-            let start = vals[1].as_int()?;
-            let end = vals[2].as_int()?;
+            let v0 = eval_expr_inner(&args[0], env, depth)?;
+            let s = v0.as_text()?;
+            let start = eval_expr_inner(&args[1], env, depth)?.as_int()?;
+            let end = eval_expr_inner(&args[2], env, depth)?.as_int()?;
             let total = s.chars().count() as i64;
             let lo = start.clamp(0, total) as usize;
             let hi = end.clamp(lo as i64, total) as usize;
             let out: String = s.chars().skip(lo).take(hi - lo).collect();
-            Ok(ExprValue::Text(out))
+            return Ok(ExprValue::Text(out));
         }
         "ratio" => {
-            let w = vals[0].as_number()?;
-            let h = vals[1].as_number()?;
+            let w = eval_expr_f64_inner(&args[0], env, depth)?;
+            let h = eval_expr_f64_inner(&args[1], env, depth)?;
             if w <= 0.0 || h <= 0.0 {
                 return Err(format!(
                     "ratio(w, h) requires positive arguments, got ({w}, {h})"
                 ));
             }
-            Ok(ExprValue::Ratio(check_finite(w / h)?))
+            return Ok(ExprValue::Ratio(check_finite(w / h)?));
         }
         "ratios" => {
-            let mut out = Vec::with_capacity(vals.len());
-            for v in vals {
-                out.push(v.as_ratio()?);
+            let mut out = Vec::with_capacity(args.len());
+            for a in args {
+                out.push(eval_expr_inner(a, env, depth)?.as_ratio()?);
             }
-            Ok(ExprValue::Ratios(out))
+            return Ok(ExprValue::Ratios(out));
         }
         "place" => {
-            let shape = match &vals[0] {
+            let v0 = eval_expr_inner(&args[0], env, depth)?;
+            let v1 = eval_expr_inner(&args[1], env, depth)?;
+            let shape = match &v0 {
                 ExprValue::Shape(s) => Arc::clone(s),
                 other => {
                     return Err(format!(
@@ -1696,7 +2003,7 @@ fn eval_call(
                     ));
                 }
             };
-            let mat = match vals[1] {
+            let mat = match v1 {
                 ExprValue::Mat2D(m) => m,
                 ref other => {
                     return Err(format!(
@@ -1705,29 +2012,33 @@ fn eval_call(
                     ));
                 }
             };
-            Ok(ExprValue::Region(Arc::new(EvalRegion::place(shape, mat))))
+            return Ok(ExprValue::Region(Arc::new(EvalRegion::place(shape, mat))));
         }
         "contains" => {
-            let region = vals[0].as_region()?;
-            let pt = vals[1].as_vec2()?;
-            Ok(ExprValue::Bool(region.contains(pt)))
+            let region = eval_expr_inner(&args[0], env, depth)?.as_region()?;
+            let pt = eval_expr_inner(&args[1], env, depth)?.as_vec2()?;
+            return Ok(ExprValue::Bool(region.contains(pt)));
         }
-        "union" => Ok(ExprValue::Region(Arc::new(EvalRegion::Union(
-            vals[0].as_region()?,
-            vals[1].as_region()?,
-        )))),
-        "intersect" => Ok(ExprValue::Region(Arc::new(EvalRegion::Intersect(
-            vals[0].as_region()?,
-            vals[1].as_region()?,
-        )))),
-        "subtract" => Ok(ExprValue::Region(Arc::new(EvalRegion::Subtract(
-            vals[0].as_region()?,
-            vals[1].as_region()?,
-        )))),
-        "xor" => Ok(ExprValue::Region(Arc::new(EvalRegion::Xor(
-            vals[0].as_region()?,
-            vals[1].as_region()?,
-        )))),
+        "union" => {
+            let r0 = eval_expr_inner(&args[0], env, depth)?.as_region()?;
+            let r1 = eval_expr_inner(&args[1], env, depth)?.as_region()?;
+            return Ok(ExprValue::Region(Arc::new(EvalRegion::Union(r0, r1))));
+        }
+        "intersect" => {
+            let r0 = eval_expr_inner(&args[0], env, depth)?.as_region()?;
+            let r1 = eval_expr_inner(&args[1], env, depth)?.as_region()?;
+            return Ok(ExprValue::Region(Arc::new(EvalRegion::Intersect(r0, r1))));
+        }
+        "subtract" => {
+            let r0 = eval_expr_inner(&args[0], env, depth)?.as_region()?;
+            let r1 = eval_expr_inner(&args[1], env, depth)?.as_region()?;
+            return Ok(ExprValue::Region(Arc::new(EvalRegion::Subtract(r0, r1))));
+        }
+        "xor" => {
+            let r0 = eval_expr_inner(&args[0], env, depth)?.as_region()?;
+            let r1 = eval_expr_inner(&args[1], env, depth)?.as_region()?;
+            return Ok(ExprValue::Region(Arc::new(EvalRegion::Xor(r0, r1))));
+        }
         _ => Err(format!("unknown function `{name}`")),
     }
 }

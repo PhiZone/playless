@@ -39,8 +39,8 @@ pub fn normalize_video_rel_path(raw: &str) -> Option<String> {
     }
 }
 
-const MAX_CHART_BYTES: usize = 32 * 1024 * 1024;
-const MAX_EXTRA_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CHART_BYTES: usize = 128 * 1024 * 1024;
+const MAX_EXTRA_BYTES: usize = 32 * 1024 * 1024;
 const MAX_AUDIO_BYTES: usize = 512 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 #[cfg(not(target_arch = "wasm32"))]

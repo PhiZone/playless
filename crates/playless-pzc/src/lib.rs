@@ -44,14 +44,13 @@ pub use compiler::{
     CompiledAnimator, CompiledEffect, CompiledGate, CompiledHook, CompiledHookCommand,
     CompiledMask, CompiledNode, CompiledNodeKind, CompiledNoteInfo, CompiledPathLayout,
     CompiledPlayback, CompiledProject, CompiledStaticEvent, CompiledStroke, CompiledTextRun,
-    CompiledTextStyle,
-    CompiledTransform, CompiledTypedProperty, CompiledWhen, EvaluatedNodePose, EvaluatedTransform,
-    RuleEvalSnapshot, SignalSnapshot,
+    CompiledTextStyle, CompiledTransform, CompiledTypedProperty, CompiledWhen, EvaluatedNodePose,
+    EvaluatedTransform, RuleEvalSnapshot, SceneEvalScratch, SignalSnapshot, VarLookup,
 };
 pub use expr::{
     EXPR_BUILTIN_FUNCTIONS, EXPR_BUILTIN_NAMESPACES, ExprAst, ExprBuiltinFnDoc, ExprDeps, ExprEnv,
-    ExprNamespaceDoc, ExprValue, JudgeGrade, NODE_EXPR_PROPERTIES, NodeExprPropDoc, eval_expr,
-    parse_expr,
+    ExprNamespaceDoc, ExprValue, JudgeGrade, NODE_EXPR_PROPERTIES, NodeExprPropDoc, ResolvedPath,
+    eval_expr, parse_expr,
 };
 pub use geometry::{
     DEFAULT_MAX_ASPECT, DEFAULT_MIN_ASPECT, EvalPath, EvalPathSeg, EvalRegion, EvalShape,

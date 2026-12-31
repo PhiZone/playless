@@ -1054,6 +1054,8 @@ pub fn cmd_export_chart_video(args: &[String]) -> Result<(), String> {
     let vp = ViewportMetrics::from_physical(width, height);
     let mut packet = FramePacket::default();
 
+    renderer.begin_pipelined_readback(width, height, 3)?;
+    let mut emitted_frames = 0u32;
     for f in 0..total_frames {
         let t = MusicTime::from_nanos(f as i64 * step_ns);
         mode.step(
@@ -1074,8 +1076,15 @@ pub fn cmd_export_chart_video(args: &[String]) -> Result<(), String> {
             &mut packet,
         );
         let scene = RenderScene::from_frame_packet(&packet);
-        let rgba = renderer.render_scene_rgba(&scene, width, height)?;
-        exporter.write_frame(f as u32, &rgba)?;
+        let reuse = exporter.take_recycled_buf();
+        if let Some(rgba) = renderer.submit_pipelined_frame(&scene, reuse)? {
+            exporter.write_frame_owned(emitted_frames, rgba)?;
+            emitted_frames += 1;
+        }
+    }
+    while let Some(rgba) = renderer.pop_pipelined_frame(exporter.take_recycled_buf())? {
+        exporter.write_frame_owned(emitted_frames, rgba)?;
+        emitted_frames += 1;
     }
     exporter.finish()?;
     println!(
@@ -1085,6 +1094,322 @@ pub fn cmd_export_chart_video(args: &[String]) -> Result<(), String> {
         fps,
         dur,
         out_path.display()
+    );
+    Ok(())
+}
+
+fn summarize_ms(samples: &mut [f64]) -> serde_json::Value {
+    if samples.is_empty() {
+        return serde_json::json!({ "mean_ms": 0.0, "p50_ms": 0.0, "p95_ms": 0.0, "p99_ms": 0.0, "max_ms": 0.0 });
+    }
+    let sum: f64 = samples.iter().sum();
+    let mean = sum / samples.len() as f64;
+    samples.sort_by(|a, b| a.total_cmp(b));
+    let pct = |p: f64| -> f64 {
+        let idx = (((samples.len() as f64) * p).ceil() as usize)
+            .saturating_sub(1)
+            .min(samples.len() - 1);
+        samples[idx]
+    };
+    serde_json::json!({
+        "mean_ms": mean,
+        "p50_ms": pct(0.50),
+        "p95_ms": pct(0.95),
+        "p99_ms": pct(0.99),
+        "max_ms": samples[samples.len() - 1],
+    })
+}
+
+/// `playless-cli bench-chart --chart <path> [--mode cpu|gpu|readback] ...`
+pub fn cmd_bench_chart(args: &[String]) -> Result<(), String> {
+    let mut chart: Option<PathBuf> = None;
+    let mut chart_id: Option<String> = None;
+    let mut respack: Option<PathBuf> = None;
+    let mut mode_str = "readback".to_string();
+    let mut start_secs = 0.0_f64;
+    let mut duration_secs: Option<f64> = None;
+    let mut fps = 60_u32;
+    let mut width = 1280_u32;
+    let mut height = 720_u32;
+    let mut disable_custom_shaders = false;
+    let mut dump_dir: Option<PathBuf> = None;
+    let mut dump_every = 60_u32;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--chart" => chart = Some(PathBuf::from(next_arg(args, &mut i, "--chart")?)),
+            "--chart-id" => chart_id = Some(next_arg(args, &mut i, "--chart-id")?),
+            "--respack" => respack = Some(PathBuf::from(next_arg(args, &mut i, "--respack")?)),
+            "--mode" => mode_str = next_arg(args, &mut i, "--mode")?,
+            "--start-secs" => {
+                start_secs = next_arg(args, &mut i, "--start-secs")?
+                    .parse::<f64>()
+                    .map_err(|e| format!("invalid --start-secs: {e}"))?;
+            }
+            "--duration-secs" => {
+                duration_secs = Some(
+                    next_arg(args, &mut i, "--duration-secs")?
+                        .parse::<f64>()
+                        .map_err(|e| format!("invalid --duration-secs: {e}"))?,
+                );
+            }
+            "--fps" => {
+                fps = next_arg(args, &mut i, "--fps")?
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --fps: {e}"))?;
+            }
+            "--width" => {
+                width = next_arg(args, &mut i, "--width")?
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --width: {e}"))?;
+            }
+            "--height" => {
+                height = next_arg(args, &mut i, "--height")?
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --height: {e}"))?;
+            }
+            "--disable-custom-shaders" => disable_custom_shaders = true,
+            "--dump-dir" => dump_dir = Some(PathBuf::from(next_arg(args, &mut i, "--dump-dir")?)),
+            "--dump-every" => {
+                dump_every = next_arg(args, &mut i, "--dump-every")?
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --dump-every: {e}"))?;
+            }
+            other => return Err(format!("unknown flag for bench-chart: {other}")),
+        }
+        i += 1;
+    }
+
+    if !matches!(mode_str.as_str(), "cpu" | "gpu" | "readback") {
+        return Err(format!("invalid --mode `{mode_str}` (expected cpu|gpu|readback)"));
+    }
+    let chart_path = chart.ok_or_else(|| "--chart <path> is required".to_string())?;
+    if let Some(dir) = &dump_dir {
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("failed to create dump dir {}: {e}", dir.display()))?;
+    }
+
+    let t_load = Instant::now();
+    let bundle = load_pzc_bundle(&chart_path, chart_id.as_deref(), false, false)?;
+    let pack = load_respack(respack.as_deref())?;
+    let mut cfg = PhigrosConfig {
+        autoplay: true,
+        ..Default::default()
+    };
+    cfg.render.skin = pack.skin_metrics();
+    cfg.render.hide_score_subline = true;
+    cfg.render.disable_custom_shaders = disable_custom_shaders;
+    let mut mode = PhigrosMode::from_bundle(&bundle, cfg).map_err(|e| e.0)?;
+
+    let mut renderer = if mode_str != "cpu" || dump_dir.is_some() {
+        let mut r = HeadlessRenderer::new()?;
+        let mut sink = HeadlessAssetSink(&mut r);
+        let _ = apply_pack_to_sink(&pack, &mut sink)?;
+        let asset_rep = apply_pzc_bundle_assets(&bundle, &mut mode, &mut sink);
+        for warning in &asset_rep.warnings {
+            if !warning.contains("awaiting host video texture binding") {
+                eprintln!("Warning: {warning}");
+            }
+        }
+        Some(r)
+    } else {
+        None
+    };
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+
+    let chart_dur = mode.duration_sec.max(1.0);
+    let dur = duration_secs.unwrap_or(chart_dur.min(10.0)).max(0.1);
+    let total_frames = ((dur * fps.max(1) as f64).ceil() as u64).max(1);
+    let step_ns = 1_000_000_000_i64 / fps.max(1) as i64;
+    let start_ns = (start_secs * 1e9).round() as i64;
+    let vp = ViewportMetrics::from_physical(width.max(1), height.max(1));
+
+    // Pre-advance judge state to start_secs if start_secs > 0.
+    if start_ns > 0 {
+        let pre_steps = (start_ns / step_ns).max(1);
+        for s in 0..pre_steps {
+            let t = MusicTime::from_nanos(s * step_ns);
+            mode.step(
+                &StepContext {
+                    music_time: t,
+                    judge_time: t,
+                    playback_rate: 1.0,
+                    viewport: vp,
+                },
+                &[],
+            );
+        }
+    }
+
+    let mut packet = FramePacket::default();
+    let mut step_times = Vec::with_capacity(total_frames as usize);
+    let mut build_times = Vec::with_capacity(total_frames as usize);
+    let mut convert_times = Vec::with_capacity(total_frames as usize);
+    let mut render_times = Vec::with_capacity(total_frames as usize);
+    let mut total_times = Vec::with_capacity(total_frames as usize);
+    let mut sum_layers = 0usize;
+    let mut sum_quads = 0usize;
+    let mut sum_meshes = 0usize;
+    let mut sum_texts = 0usize;
+    let mut sum_fx = 0usize;
+    let mut dumped = 0usize;
+
+    if mode_str == "readback" {
+        renderer
+            .as_mut()
+            .expect("renderer initialized")
+            .begin_pipelined_readback(width, height, 3)?;
+    }
+    let mut recycle_rgba: Option<Vec<u8>> = None;
+    let mut completed_idx = 0u64;
+
+    let wall_t0 = Instant::now();
+    for f in 0..total_frames {
+        let t_frame = Instant::now();
+        let t = MusicTime::from_nanos(start_ns + f as i64 * step_ns);
+
+        let t0 = Instant::now();
+        mode.step(
+            &StepContext {
+                music_time: t,
+                judge_time: t,
+                playback_rate: 1.0,
+                viewport: vp,
+            },
+            &[],
+        );
+        step_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+        let t1 = Instant::now();
+        let stats = mode.build_frame_with_stats(
+            &EvalContext {
+                music_time: t,
+                viewport: vp,
+            },
+            &mut packet,
+        )?;
+        build_times.push(t1.elapsed().as_secs_f64() * 1000.0);
+        sum_layers += packet.layers.len();
+        sum_quads += stats.quad_count;
+        sum_meshes += stats.mesh_count;
+        sum_texts += stats.text_count;
+        sum_fx += stats.active_effect_passes;
+
+        let t2 = Instant::now();
+        let scene = RenderScene::from_frame_packet(&packet);
+        convert_times.push(t2.elapsed().as_secs_f64() * 1000.0);
+
+        let should_dump = dump_dir.is_some() && dump_every > 0 && (f as u32 % dump_every == 0);
+        let t3 = Instant::now();
+        match mode_str.as_str() {
+            "cpu" => {
+                if should_dump {
+                    let r = renderer.as_mut().expect("renderer initialized for dump");
+                    let rgba = r.render_scene_rgba(&scene, width, height)?;
+                    if let Some(dir) = &dump_dir {
+                        let img = RgbaImage::from_raw(width, height, rgba)
+                            .ok_or_else(|| "pixel buffer size mismatch".to_string())?;
+                        let path = dir.join(format!("frame_{f:05}.png"));
+                        img.save(&path)
+                            .map_err(|e| format!("failed to save {}: {e}", path.display()))?;
+                        dumped += 1;
+                    }
+                }
+            }
+            "gpu" => {
+                let r = renderer.as_mut().expect("renderer initialized");
+                if should_dump {
+                    let rgba = r.render_scene_rgba(&scene, width, height)?;
+                    if let Some(dir) = &dump_dir {
+                        let img = RgbaImage::from_raw(width, height, rgba)
+                            .ok_or_else(|| "pixel buffer size mismatch".to_string())?;
+                        let path = dir.join(format!("frame_{f:05}.png"));
+                        img.save(&path)
+                            .map_err(|e| format!("failed to save {}: {e}", path.display()))?;
+                        dumped += 1;
+                    }
+                } else {
+                    r.render_scene_offscreen(&scene, width, height)?;
+                }
+            }
+            "readback" => {
+                let r = renderer.as_mut().expect("renderer initialized");
+                let reuse = recycle_rgba.take();
+                if let Some(rgba) = r.submit_pipelined_frame(&scene, reuse)? {
+                    let dump_this =
+                        dump_dir.is_some() && dump_every > 0 && (completed_idx as u32 % dump_every == 0);
+                    if dump_this && let Some(dir) = &dump_dir {
+                        let img = RgbaImage::from_raw(width, height, rgba.clone())
+                            .ok_or_else(|| "pixel buffer size mismatch".to_string())?;
+                        let path = dir.join(format!("frame_{completed_idx:05}.png"));
+                        img.save(&path)
+                            .map_err(|e| format!("failed to save {}: {e}", path.display()))?;
+                        dumped += 1;
+                    }
+                    recycle_rgba = Some(rgba);
+                    completed_idx += 1;
+                }
+            }
+            _ => unreachable!(),
+        }
+        render_times.push(t3.elapsed().as_secs_f64() * 1000.0);
+        total_times.push(t_frame.elapsed().as_secs_f64() * 1000.0);
+    }
+    if mode_str == "readback" {
+        let r = renderer.as_mut().expect("renderer initialized");
+        while let Some(rgba) = r.pop_pipelined_frame(recycle_rgba.take())? {
+            let dump_this = dump_dir.is_some()
+                && dump_every > 0
+                && (completed_idx as u32 % dump_every == 0);
+            if dump_this && let Some(dir) = &dump_dir {
+                let img = RgbaImage::from_raw(width, height, rgba.clone())
+                    .ok_or_else(|| "pixel buffer size mismatch".to_string())?;
+                let path = dir.join(format!("frame_{completed_idx:05}.png"));
+                img.save(&path)
+                    .map_err(|e| format!("failed to save {}: {e}", path.display()))?;
+                dumped += 1;
+            }
+            recycle_rgba = Some(rgba);
+            completed_idx += 1;
+        }
+    }
+    let wall_ms = wall_t0.elapsed().as_secs_f64() * 1000.0;
+    let nf = total_frames as f64;
+    let adapter = renderer
+        .as_ref()
+        .map(|r| format!("{} ({:?})", r.adapter_report().name, r.adapter_report().backend));
+    let out = serde_json::json!({
+        "chart": chart_path.display().to_string(),
+        "mode": mode_str,
+        "resolution": [width, height],
+        "fps_sample": fps,
+        "start_secs": start_secs,
+        "duration_secs": dur,
+        "frames": total_frames,
+        "adapter": adapter,
+        "load_ms": load_ms,
+        "wall_ms": wall_ms,
+        "achieved_fps": nf * 1000.0 / wall_ms.max(1e-6),
+        "dumped_frames": dumped,
+        "stages": {
+            "step": summarize_ms(&mut step_times),
+            "build_frame": summarize_ms(&mut build_times),
+            "scene_convert": summarize_ms(&mut convert_times),
+            "render": summarize_ms(&mut render_times),
+            "frame_total": summarize_ms(&mut total_times),
+        },
+        "avg_scene": {
+            "layers": sum_layers as f64 / nf,
+            "quads": sum_quads as f64 / nf,
+            "meshes": sum_meshes as f64 / nf,
+            "texts": sum_texts as f64 / nf,
+            "fx": sum_fx as f64 / nf,
+        }
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
     );
     Ok(())
 }

@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
 use crate::pzc::ast::{
-    AnimatorSample, AssetKind, Axis, EffectFallback, FillRule, LinearColor, MediaFit,
+    AssetKind, Axis, EffectFallback, FillRule, LinearColor, MediaFit,
     NodeKindSpec, PathOrient, PathOverflow, RegionLiteral, ShaderDefault, TextAlignSpec,
     TextDirection, TextOrientation, TextOverflow, TextWrap, WritingMode,
 };
@@ -200,6 +200,20 @@ pub fn build_phigros_frame(
     opts: &RenderOptions,
     out: &mut FramePacket,
 ) -> Result<FrameStats, String> {
+    let mut scratch = crate::pzc::SceneEvalScratch::default();
+    build_phigros_frame_with_scratch(compiled, judge, music_time_ns, viewport, opts, out, &mut scratch)
+}
+
+/// Pure read-only frame builder reusing caller-provided [`crate::pzc::SceneEvalScratch`] buffers.
+pub fn build_phigros_frame_with_scratch(
+    compiled: &CompiledProject,
+    judge: &JudgeEngine,
+    music_time_ns: i64,
+    viewport: ViewportMetrics,
+    opts: &RenderOptions,
+    out: &mut FramePacket,
+    scratch: &mut crate::pzc::SceneEvalScratch,
+) -> Result<FrameStats, String> {
     let vp_w = viewport.physical_px[0].max(1) as f64;
     let vp_h = viewport.physical_px[1].max(1) as f64;
     let eval_ns = StageTransition::eval_time_ns(music_time_ns, opts.duration_sec);
@@ -237,7 +251,10 @@ pub fn build_phigros_frame(
             crate::rules::FcApStatus::None => LinearColor::WHITE,
         }
     };
-    let (stage, vars, poses) = compiled.eval_scene_at(eval_ns, [vp_w, vp_h], &vis_snap)?;
+    compiled.eval_scene_with_scratch(eval_ns, [vp_w, vp_h], &vis_snap, true, scratch)?;
+    let stage = scratch.stage;
+    let vars = crate::pzc::VarLookup::Dense(&scratch.var_values);
+    let poses = &scratch.poses;
     let tr = StageTransition::evaluate(music_time_ns, opts.duration_sec, stage.rect_px[2] as f32);
 
     let vp_aspect = vp_w / vp_h;
@@ -247,13 +264,12 @@ pub fn build_phigros_frame(
         ..TrackSampleCtx::default()
     };
 
-    // Track which HUD slots are explicitly overridden by `kind: "hud"` nodes.
-    let mut hud_overrides: HashMap<HudSlot, usize> = HashMap::new();
-    for (idx, node) in compiled.project.nodes.iter().enumerate() {
-        if let NodeKindSpec::Hud { slot } = &node.kind
-            && let Some(typed) = HudSlot::parse(slot)
-        {
-            hud_overrides.insert(typed, idx);
+    // Track which HUD slots are explicitly overridden by `kind: "hud"` nodes (O(H) precomputed).
+    let mut hud_overrides: HashMap<HudSlot, usize> =
+        HashMap::with_capacity(compiled.hud_node_indices.len());
+    for (slot, idx) in &compiled.hud_node_indices {
+        if let Some(typed) = HudSlot::parse(slot) {
+            hud_overrides.insert(typed, *idx);
         }
     }
 
@@ -305,9 +321,11 @@ pub fn build_phigros_frame(
     }
 
     // Emit nodes in declaration order; FramePacket sorts by `(sort_key, layer_id)` stably!
+    let has_path_point_anims = compiled.has_path_point_animators;
+    let half_stage_x = stage.stage_du[0] * 0.5;
+    let half_stage_y = stage.stage_du[1] * 0.5;
     for (idx, node) in compiled.project.nodes.iter().enumerate() {
         let cn = &compiled.nodes[idx];
-        let pose = &poses[idx];
 
         // Lifetime `[start, end)` check for visual & media nodes (not Note gameplay lifetime).
         if let Some(s) = cn.start_ns
@@ -321,9 +339,67 @@ pub fn build_phigros_frame(
             continue;
         }
 
-        if !pose.visible && !matches!(node.kind, NodeKindSpec::Adjustment { .. }) {
-            continue;
-        }
+        // Fast deferred path for pure leaf Note nodes: skip completed/finished notes BEFORE
+        // evaluating scroll, visible, transform, or matrix multiplication, and check `visible`
+        // before transform/matrix math while keeping 100% identical stage frustum semantics!
+        let deferred_pose: Option<EvaluatedNodePose>;
+        let pose: &EvaluatedNodePose = if compiled.node_can_defer_note_eval[idx] {
+            let mut is_hold = false;
+            if let NodeKindSpec::Note {
+                note_type,
+                playable,
+                ..
+            } = &node.kind
+            {
+                let note_info = cn.note.as_ref().unwrap();
+                let note_kind = NoteType::parse(note_type).unwrap_or(NoteType::Tap);
+                is_hold = note_kind == NoteType::Hold;
+                if *playable {
+                    if let Some(st) = judge.node_to_playable[idx].map(|pi| judge.notes[pi]) {
+                        match note_kind {
+                            NoteType::Hold => {
+                                let until_ns = note_info.until_ns.unwrap_or(note_info.at_ns);
+                                if music_time_ns >= until_ns {
+                                    continue;
+                                }
+                            }
+                            _ => {
+                                if matches!(st.phase, NotePhase::Completed(_)) {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let end_t = note_info.until_ns.unwrap_or(note_info.at_ns);
+                    if cn.end_ns.is_none() && music_time_ns >= end_t {
+                        continue;
+                    }
+                }
+            }
+            let cull_bounds = if !is_hold && !has_path_point_anims {
+                Some((
+                    [half_stage_x, half_stage_y],
+                    400.0,
+                    (opts.user_note_scale as f64).max(1.0),
+                ))
+            } else {
+                None
+            };
+            let Some(dp) =
+                compiled.eval_deferred_note_if_visible(idx, &vis_snap, scratch, cull_bounds)?
+            else {
+                continue;
+            };
+            deferred_pose = Some(dp);
+            deferred_pose.as_ref().unwrap()
+        } else {
+            let p = &poses[idx];
+            if !p.visible && !matches!(node.kind, NodeKindSpec::Adjustment { .. }) {
+                continue;
+            }
+            p
+        };
 
         let sort_key = depth_to_sort_key(pose.z_index as f32);
         let tctx = TrackSampleCtx {
@@ -340,8 +416,8 @@ pub fn build_phigros_frame(
             stage: Some(stage),
             viewport_aspect: vp_aspect,
             rule_snap: &vis_snap,
-            var_values: &vars,
-            node_poses: crate::pzc::compiler::PoseView::Ready(&poses),
+            var_values: vars,
+            node_poses: crate::pzc::compiler::PoseView::Ready(poses),
             self_idx: Some(idx),
             parent_idx: cn.parent_idx,
             base_pose: None,
@@ -363,37 +439,46 @@ pub fn build_phigros_frame(
                     stroke_width,
                 },
             ) => {
-                let region = compiled.eval_region_source(
-                    geometry,
-                    pose.world,
-                    &tctx,
-                    stage,
-                    &vars,
-                    &poses,
-                    &vis_snap,
-                    Some(idx),
-                    None,
-                )?;
+                if pose.opacity <= 0.0 && cn.effects.is_empty() {
+                    continue;
+                }
                 let fill_col = match fill {
                     Some(f) => f.eval(&tctx, &env)?,
                     None => LinearColor::WHITE,
                 };
                 let eff_fill = mul_tint_opacity(fill_col, pose.tint, pose.opacity);
-                if eff_fill.a > 1e-4 {
-                    emit_region_fill(
-                        &region,
-                        eff_fill.to_srgb_f32(),
-                        &stage,
-                        sort_key,
-                        out,
-                        &mut stats,
-                    );
-                }
-                if let (Some(sc), Some(sw)) = (stroke_color, stroke_width) {
+                let has_fill = eff_fill.a > 1e-4;
+                let stroke_eval = if let (Some(sc), Some(sw)) = (stroke_color, stroke_width) {
                     let s_col = sc.eval(&tctx, &env)?;
                     let s_w = sw.eval(&tctx, &env)?;
                     let eff_stroke = mul_tint_opacity(s_col, pose.tint, pose.opacity);
-                    if s_w > 1e-4 && eff_stroke.a > 1e-4 {
+                    (s_w > 1e-4 && eff_stroke.a > 1e-4).then_some((s_w, eff_stroke))
+                } else {
+                    None
+                };
+                if has_fill || stroke_eval.is_some() {
+                    let region = compiled.eval_region_source_with_vars(
+                        geometry,
+                        pose.world,
+                        &tctx,
+                        stage,
+                        vars,
+                        poses,
+                        &vis_snap,
+                        Some(idx),
+                        None,
+                    )?;
+                    if has_fill {
+                        emit_region_fill(
+                            &region,
+                            eff_fill.to_srgb_f32(),
+                            &stage,
+                            sort_key,
+                            out,
+                            &mut stats,
+                        );
+                    }
+                    if let Some((s_w, eff_stroke)) = stroke_eval {
                         emit_region_stroke(
                             &region,
                             s_w,
@@ -407,6 +492,9 @@ pub fn build_phigros_frame(
                 }
             }
             (NodeKindSpec::Image { .. }, CompiledNodeKind::Image { source, size, fit }) => {
+                if pose.opacity <= 0.0 && cn.effects.is_empty() {
+                    continue;
+                }
                 let sz = size.eval(&tctx, &env)?;
                 let (tex, src_dims) = opts
                     .assets
@@ -543,6 +631,9 @@ pub fn build_phigros_frame(
                     path,
                 },
             ) => {
+                if pose.opacity <= 0.0 && cn.effects.is_empty() {
+                    continue;
+                }
                 let content = cn.text.as_ref().ok_or("missing compiled text channel")?;
                 let text_str = eval_text_source(content, &tctx, &env)?;
                 if text_str.is_empty() {
@@ -634,10 +725,7 @@ pub fn build_phigros_frame(
                         }
                     }
                 };
-                let has_cluster_anims = compiled.animators.iter().any(|a| {
-                    a.sample == AnimatorSample::Cluster
-                        && a.members.iter().any(|&(mi, _)| mi == idx)
-                });
+                let has_cluster_anims = compiled.node_has_cluster_animator[idx];
 
                 if let Some(pl) = path {
                     let eval_path = compiled.eval_path_by_id(&pl.shape, &tctx, &env)?;
@@ -695,8 +783,8 @@ pub fn build_phigros_frame(
                         &tctx,
                         &env,
                         &stage,
-                        &vars,
-                        &poses,
+                        vars,
+                        poses,
                         &vis_snap,
                         sort_key,
                         out,
@@ -804,16 +892,17 @@ pub fn build_phigros_frame(
                             } else {
                                 0.0
                             };
-                            let (c_off, c_rot, c_scale, op, tint) = compiled.eval_cluster_look(
-                                idx,
-                                ci,
-                                progress,
-                                music_time_ns,
-                                stage,
-                                &vars,
-                                &poses,
-                                &vis_snap,
-                            )?;
+                            let (c_off, c_rot, c_scale, op, tint) = compiled
+                                .eval_cluster_look_with_vars(
+                                    idx,
+                                    ci,
+                                    progress,
+                                    music_time_ns,
+                                    stage,
+                                    vars,
+                                    poses,
+                                    &vis_snap,
+                                )?;
                             let t_srgb = tint.to_srgb_f32();
                             let op_f = op.clamp(0.0, 1.0) as f32;
                             cluster_transforms.push(TextClusterTransform {
@@ -916,8 +1005,6 @@ pub fn build_phigros_frame(
                 // Stage-space frustum culling (NOT local `note_distance`!): a judge line parked far
                 // off-screen (e.g. `moveY = -8000`) can project notes at `note_distance = +8000`
                 // directly onto the visible stage, so culling must test actual stage coordinates.
-                let half_stage_x = stage.stage_du[0] * 0.5;
-                let half_stage_y = stage.stage_du[1] * 0.5;
                 let note_scale_mag = pose
                     .transform
                     .scale[0]
@@ -928,10 +1015,6 @@ pub fn build_phigros_frame(
                 let cull_margin_du = 400.0 * note_scale_mag;
                 let cull_bound_x = half_stage_x + cull_margin_du;
                 let cull_bound_y = half_stage_y + cull_margin_du;
-                let has_path_point_anims = compiled
-                    .animators
-                    .iter()
-                    .any(|a| a.sample == crate::pzc::ast::AnimatorSample::PathPoint);
                 if note_kind != NoteType::Hold && !has_path_point_anims {
                     let note_stage = pose.landing.transform_point([0.0, -pose.note_distance]);
                     if !note_stage[0].is_finite()
@@ -958,18 +1041,28 @@ pub fn build_phigros_frame(
                 geometry_key = note_sort;
                 let is_hl = opts.simultaneous_note_hint && judge.simultaneous[idx];
 
-                let (look_off, look_rot, look_scale, pp_opacity, pp_tint) = compiled
-                    .eval_path_point_look(
-                        idx,
-                        pose.note_delta_beat,
-                        pose.note_distance,
-                        0.0,
-                        music_time_ns,
-                        stage,
-                        &vars,
-                        &poses,
-                        &vis_snap,
-                    )?;
+                let (look_off, look_rot, look_scale, pp_opacity, pp_tint) =
+                    if has_path_point_anims {
+                        compiled.eval_path_point_look_with_vars(
+                            idx,
+                            pose.note_delta_beat,
+                            pose.note_distance,
+                            0.0,
+                            music_time_ns,
+                            stage,
+                            vars,
+                            poses,
+                            &vis_snap,
+                        )?
+                    } else {
+                        (
+                            pose.look_offset,
+                            pose.look_rotation,
+                            pose.look_scale,
+                            pose.opacity,
+                            pose.tint,
+                        )
+                    };
                 let eff_col = mul_tint_opacity(LinearColor::WHITE, pp_tint, pp_opacity * alpha_mul);
                 if eff_col.a <= 1e-4 {
                     continue;
@@ -994,7 +1087,10 @@ pub fn build_phigros_frame(
                 let flipped_y = sy < 0.0;
 
                 if note_kind == NoteType::Hold {
-                    let scroll = compiled.scroll_for(note_info.scroll_id.as_deref());
+                    let now_pos = note_info
+                        .scroll_idx
+                        .map(|si| scratch.scroll_pos_now[si])
+                        .unwrap_or(scratch.default_scroll_now);
                     let head_dist = if music_time_ns >= note_info.at_ns {
                         offset
                     } else {
@@ -1003,7 +1099,7 @@ pub fn build_phigros_frame(
                     let raw_tail_dist = note_info
                         .until_scroll_pos
                         .unwrap_or(note_info.at_scroll_pos)
-                        - scroll.position_at(music_sec, &compiled.timeline);
+                        - now_pos;
                     let tail_dist = raw_tail_dist * mult + offset;
                     if !has_path_point_anims {
                         let head_st = pose.landing.transform_point([0.0, -head_dist]);
@@ -1120,15 +1216,15 @@ pub fn build_phigros_frame(
                                 let d_s = head_dist + (tail_dist - head_dist) * u;
                                 let b_s = head_beat + (tail_beat - head_beat) * u - beat;
                                 let (lo_s, _, _, _, _) = if segs > 1 {
-                                    compiled.eval_path_point_look(
+                                    compiled.eval_path_point_look_with_vars(
                                         idx,
                                         b_s,
                                         d_s,
                                         u,
                                         music_time_ns,
                                         stage,
-                                        &vars,
-                                        &poses,
+                                        vars,
+                                        poses,
                                         &vis_snap,
                                     )?
                                 } else {
@@ -2932,7 +3028,7 @@ fn emit_path_text(
     tctx: &TrackSampleCtx,
     env: &ProjectEvalEnv<'_>,
     stage: &StageLayout,
-    vars: &BTreeMap<String, crate::pzc::ExprValue>,
+    vars: crate::pzc::VarLookup<'_>,
     poses: &[EvaluatedNodePose],
     vis_snap: &crate::pzc::RuleEvalSnapshot,
     sort_key: i32,
@@ -3079,7 +3175,7 @@ fn emit_path_text(
             } else {
                 0.0
             };
-            let (off, rot, scale, op, tint) = compiled.eval_cluster_look(
+            let (off, rot, scale, op, tint) = compiled.eval_cluster_look_with_vars(
                 node_idx,
                 ci,
                 progress,

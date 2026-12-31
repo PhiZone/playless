@@ -1,5 +1,8 @@
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use playless_assets::font::{DynamicAlphaFontAtlas, default_font_stack};
@@ -38,6 +41,7 @@ const MESH_VERTEX_ATTRS: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![
 const FX_SLOT_STRIDE: u64 = 256;
 const MAX_FX_SLOTS: usize = 64;
 const AUX_UBO_SLOTS: usize = 128;
+const TEXT_LAYOUT_CACHE_MAX: usize = 512;
 /// Multisample count used by the direct non-PostFX scene pass (4x is guaranteed by WebGPU).
 const MSAA_SAMPLES: u32 = 4;
 
@@ -196,9 +200,148 @@ struct VideoGpuSlot {
 }
 
 struct GpuTexture {
-    _texture: wgpu::Texture,
+    texture: wgpu::Texture,
     _view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
+    width: u32,
+    height: u32,
+}
+
+struct CachedTextLayout {
+    font: FontId,
+    size_px_bits: u32,
+    color_bits: [u32; 4],
+    align: TextAlign,
+    anchor_bits: [u32; 2],
+    rotation_bits: u32,
+    scale_bits: [u32; 2],
+    max_width_bits: Option<u32>,
+    text: String,
+    typography: Option<Box<playless_draw::TextTypography>>,
+    layout: Arc<(ShapedTextLayout, [f32; 2])>,
+    last_used_frame: u64,
+}
+
+impl CachedTextLayout {
+    fn from_run(
+        run: &TextRun,
+        layout: Arc<(ShapedTextLayout, [f32; 2])>,
+        frame: u64,
+    ) -> Self {
+        Self {
+            font: run.font,
+            size_px_bits: run.size_px.to_bits(),
+            color_bits: [
+                run.color[0].to_bits(),
+                run.color[1].to_bits(),
+                run.color[2].to_bits(),
+                run.color[3].to_bits(),
+            ],
+            align: run.align,
+            anchor_bits: [run.anchor[0].to_bits(), run.anchor[1].to_bits()],
+            rotation_bits: run.rotation.to_bits(),
+            scale_bits: [run.scale[0].to_bits(), run.scale[1].to_bits()],
+            max_width_bits: run.max_width.map(f32::to_bits),
+            text: run.text.clone(),
+            typography: run.typography.clone(),
+            layout,
+            last_used_frame: frame,
+        }
+    }
+
+    #[inline]
+    fn matches(&self, run: &TextRun) -> bool {
+        self.font == run.font
+            && self.size_px_bits == run.size_px.to_bits()
+            && self.color_bits
+                == [
+                    run.color[0].to_bits(),
+                    run.color[1].to_bits(),
+                    run.color[2].to_bits(),
+                    run.color[3].to_bits(),
+                ]
+            && self.align == run.align
+            && self.anchor_bits == [run.anchor[0].to_bits(), run.anchor[1].to_bits()]
+            && self.rotation_bits == run.rotation.to_bits()
+            && self.scale_bits == [run.scale[0].to_bits(), run.scale[1].to_bits()]
+            && self.max_width_bits == run.max_width.map(f32::to_bits)
+            && self.text == run.text
+            && self.typography == run.typography
+    }
+}
+
+fn hash_text_run_layout_key(run: &TextRun) -> u64 {
+    let mut h = DefaultHasher::new();
+    run.font.hash(&mut h);
+    run.size_px.to_bits().hash(&mut h);
+    for c in run.color {
+        c.to_bits().hash(&mut h);
+    }
+    run.align.hash(&mut h);
+    run.anchor[0].to_bits().hash(&mut h);
+    run.anchor[1].to_bits().hash(&mut h);
+    run.rotation.to_bits().hash(&mut h);
+    run.scale[0].to_bits().hash(&mut h);
+    run.scale[1].to_bits().hash(&mut h);
+    run.max_width.map(f32::to_bits).hash(&mut h);
+    run.text.hash(&mut h);
+    if let Some(typo) = &run.typography {
+        1u8.hash(&mut h);
+        for f in &typo.fallback_fonts {
+            f.0.hash(&mut h);
+        }
+        typo.line_height.map(f32::to_bits).hash(&mut h);
+        typo.tracking_px.to_bits().hash(&mut h);
+        typo.direction.hash(&mut h);
+        typo.writing_mode.hash(&mut h);
+        typo.orientation.hash(&mut h);
+        typo.align_mode.hash(&mut h);
+        typo.language.hash(&mut h);
+        typo.box_size
+            .map(|b| [b[0].to_bits(), b[1].to_bits()])
+            .hash(&mut h);
+        typo.wrap.hash(&mut h);
+        typo.overflow.hash(&mut h);
+        for (tag, v) in &typo.axes {
+            tag.hash(&mut h);
+            v.to_bits().hash(&mut h);
+        }
+        typo.features.hash(&mut h);
+        if let Some(st) = &typo.stroke {
+            1u8.hash(&mut h);
+            for c in st.color {
+                c.to_bits().hash(&mut h);
+            }
+            st.width_px.to_bits().hash(&mut h);
+        } else {
+            0u8.hash(&mut h);
+        }
+        typo.spans.len().hash(&mut h);
+        for sp in &typo.spans {
+            sp.range.hash(&mut h);
+            sp.font.map(|f| f.0).hash(&mut h);
+            sp.size_px.map(f32::to_bits).hash(&mut h);
+            sp.tracking_px.map(f32::to_bits).hash(&mut h);
+            sp.color
+                .map(|c| [c[0].to_bits(), c[1].to_bits(), c[2].to_bits(), c[3].to_bits()])
+                .hash(&mut h);
+            sp.language.hash(&mut h);
+        }
+        typo.cluster_transforms.len().hash(&mut h);
+        for ct in &typo.cluster_transforms {
+            ct.offset[0].to_bits().hash(&mut h);
+            ct.offset[1].to_bits().hash(&mut h);
+            ct.rotation.to_bits().hash(&mut h);
+            ct.scale[0].to_bits().hash(&mut h);
+            ct.scale[1].to_bits().hash(&mut h);
+            for c in ct.color_mul {
+                c.to_bits().hash(&mut h);
+            }
+        }
+    } else {
+        0u8.hash(&mut h);
+    }
+    h.finish()
 }
 
 pub struct RenderTarget<'a> {
@@ -351,6 +494,12 @@ pub struct FrameRenderer {
     cpu_texts: Vec<SpriteInstance>,
     cpu_mesh_verts: Vec<MeshVertex>,
     cpu_mesh_indices: Vec<u32>,
+    cpu_fx_ubo: Vec<u8>,
+
+    // Bounded text shaping/layout cache (invalidated whenever fonts change).
+    text_layout_cache: HashMap<u64, Vec<CachedTextLayout>>,
+    text_layout_cache_count: usize,
+    frame_counter: u64,
 }
 
 pub const MAX_POST_FX_SLOTS: usize = MAX_FX_SLOTS;
@@ -901,6 +1050,10 @@ impl FrameRenderer {
             cpu_texts: Vec::with_capacity(256),
             cpu_mesh_verts: Vec::with_capacity(512),
             cpu_mesh_indices: Vec::with_capacity(1024),
+            cpu_fx_ubo: Vec::new(),
+            text_layout_cache: HashMap::with_capacity(64),
+            text_layout_cache_count: 0,
+            frame_counter: 0,
         };
 
         for (id, wgsl) in all_builtin_shaders() {
@@ -948,6 +1101,7 @@ impl FrameRenderer {
             self.max_texture_dim,
         );
         self.fonts.insert(id, GpuFont { atlas, tex });
+        self.invalidate_text_layout_cache();
         Ok(())
     }
 
@@ -956,7 +1110,11 @@ impl FrameRenderer {
         if id == FontId::DEFAULT {
             return false;
         }
-        self.fonts.remove(&id).is_some()
+        let removed = self.fonts.remove(&id).is_some();
+        if removed {
+            self.invalidate_text_layout_cache();
+        }
+        removed
     }
 
     /// Resets `FontId::DEFAULT` back to the embedded default TrueType font and removes custom fonts.
@@ -975,6 +1133,46 @@ impl FrameRenderer {
                 || id.0 == playless_draw::FontId::NOCTURNE_UI.0
         });
         self.fonts.insert(FontId::DEFAULT, default_font);
+        self.invalidate_text_layout_cache();
+    }
+
+    fn invalidate_text_layout_cache(&mut self) {
+        self.text_layout_cache.clear();
+        self.text_layout_cache_count = 0;
+    }
+
+    fn get_or_layout_text_run(&mut self, run: &TextRun) -> Arc<(ShapedTextLayout, [f32; 2])> {
+        let hash = hash_text_run_layout_key(run);
+        let frame = self.frame_counter;
+        if let Some(bucket) = self.text_layout_cache.get_mut(&hash) {
+            for entry in bucket.iter_mut() {
+                if entry.matches(run) {
+                    entry.last_used_frame = frame;
+                    return Arc::clone(&entry.layout);
+                }
+            }
+        }
+        if self.text_layout_cache_count >= TEXT_LAYOUT_CACHE_MAX {
+            let cutoff = frame.saturating_sub(2);
+            let mut remaining = 0usize;
+            self.text_layout_cache.retain(|_, bucket| {
+                bucket.retain(|e| e.last_used_frame >= cutoff);
+                remaining += bucket.len();
+                !bucket.is_empty()
+            });
+            if remaining >= TEXT_LAYOUT_CACHE_MAX {
+                self.text_layout_cache.clear();
+                remaining = 0;
+            }
+            self.text_layout_cache_count = remaining;
+        }
+        let layout = Arc::new(layout_text_run(&self.fonts, run));
+        self.text_layout_cache
+            .entry(hash)
+            .or_default()
+            .push(CachedTextLayout::from_run(run, Arc::clone(&layout), frame));
+        self.text_layout_cache_count += 1;
+        layout
     }
 
     /// Configures a stricter maximum 2D texture dimension cap (always clamped to the device limit).
@@ -1073,9 +1271,11 @@ impl FrameRenderer {
         self.textures.insert(
             id,
             GpuTexture {
-                _texture: rgba_texture.clone(),
+                texture: rgba_texture.clone(),
                 _view: rgba_view.clone(),
                 bind_group,
+                width: w,
+                height: h,
             },
         );
         self.video_slots.insert(
@@ -1426,13 +1626,19 @@ impl FrameRenderer {
         }
 
         let fx_count = scene.effects.len().min(MAX_FX_SLOTS);
-        for (k, fx) in scene.effects[..fx_count].iter().enumerate() {
-            let ubo = EffectUniform { params: fx.params };
-            queue.write_buffer(
-                &self.fx_ubo,
-                (k as u64) * FX_SLOT_STRIDE,
-                bytemuck::bytes_of(&ubo),
-            );
+        if fx_count > 0 {
+            let stride = FX_SLOT_STRIDE as usize;
+            let total_bytes = fx_count * stride;
+            if self.cpu_fx_ubo.len() < total_bytes {
+                self.cpu_fx_ubo.resize(total_bytes, 0);
+            }
+            for (k, fx) in scene.effects[..fx_count].iter().enumerate() {
+                let ubo = EffectUniform { params: fx.params };
+                let bytes = bytemuck::bytes_of(&ubo);
+                let off = k * stride;
+                self.cpu_fx_ubo[off..off + bytes.len()].copy_from_slice(bytes);
+            }
+            queue.write_buffer(&self.fx_ubo, 0, &self.cpu_fx_ubo[..total_bytes]);
         }
 
         let mut effects: Vec<(usize, PostFxPass)> = scene.effects[..fx_count]
@@ -2189,9 +2395,12 @@ impl FrameRenderer {
         sprites: &[SpriteBatch],
         meshes: &[MeshBatch],
         texts: &[TextRun],
-        staged_layouts: &HashMap<usize, (ShapedTextLayout, [f32; 2])>,
+        staged_layouts: &HashMap<usize, Arc<(ShapedTextLayout, [f32; 2])>>,
     ) -> Vec<DrawOp> {
-        let mut ops = Vec::new();
+        if sprites.is_empty() && meshes.is_empty() && texts.is_empty() {
+            return Vec::new();
+        }
+        let mut ops = Vec::with_capacity(sprites.len() + meshes.len().min(4) + usize::from(!texts.is_empty()));
 
         for batch in sprites {
             if batch.instances.is_empty() {
@@ -2200,30 +2409,58 @@ impl FrameRenderer {
             let start = self.cpu_sprites.len() as u32;
             self.cpu_sprites.extend_from_slice(&batch.instances);
             let end = self.cpu_sprites.len() as u32;
-            ops.push(DrawOp::Sprite {
-                blend: batch.blend,
-                texture: batch.texture,
-                instance_start: start,
-                instance_end: end,
-            });
+            if let Some(DrawOp::Sprite {
+                blend,
+                texture,
+                instance_end,
+                ..
+            }) = ops.last_mut()
+                && *blend == batch.blend
+                && *texture == batch.texture
+                && *instance_end == start
+            {
+                *instance_end = end;
+            } else {
+                ops.push(DrawOp::Sprite {
+                    blend: batch.blend,
+                    texture: batch.texture,
+                    instance_start: start,
+                    instance_end: end,
+                });
+            }
         }
 
         for mesh in meshes {
             if mesh.vertices.is_empty() || mesh.indices.is_empty() {
                 continue;
             }
-            let base_vertex = self.cpu_mesh_verts.len() as i32;
+            let vert_offset = self.cpu_mesh_verts.len() as u32;
             let index_start = self.cpu_mesh_indices.len() as u32;
             self.cpu_mesh_verts.extend_from_slice(&mesh.vertices);
-            self.cpu_mesh_indices.extend_from_slice(&mesh.indices);
+            self.cpu_mesh_indices
+                .extend(mesh.indices.iter().map(|&idx| idx + vert_offset));
             let index_end = self.cpu_mesh_indices.len() as u32;
-            ops.push(DrawOp::Mesh {
-                blend: mesh.blend,
-                texture: mesh.texture,
-                index_start,
-                index_end,
-                base_vertex,
-            });
+            if let Some(DrawOp::Mesh {
+                blend,
+                texture,
+                index_end: prev_end,
+                base_vertex: 0,
+                ..
+            }) = ops.last_mut()
+                && *blend == mesh.blend
+                && *texture == mesh.texture
+                && *prev_end == index_start
+            {
+                *prev_end = index_end;
+            } else {
+                ops.push(DrawOp::Mesh {
+                    blend: mesh.blend,
+                    texture: mesh.texture,
+                    index_start,
+                    index_end,
+                    base_vertex: 0,
+                });
+            }
         }
 
         if !texts.is_empty() {
@@ -2252,9 +2489,10 @@ impl FrameRenderer {
 
             for run in texts {
                 let key = std::ptr::from_ref(run) as usize;
-                let Some((shaped, eff_scale)) = staged_layouts.get(&key) else {
+                let Some(entry) = staged_layouts.get(&key) else {
                     continue;
                 };
+                let (shaped, eff_scale) = entry.as_ref();
                 if shaped.glyphs.is_empty() {
                     continue;
                 }
@@ -2357,13 +2595,22 @@ impl FrameRenderer {
         layer_masks: &[((u32, i32), Vec<SceneLayerMask>)],
         effect_blends: &[SceneEffectBlend],
     ) -> (Vec<LayerOps>, HashMap<i32, StagedEffectBlend>) {
+        self.frame_counter = self.frame_counter.wrapping_add(1);
         self.cpu_sprites.clear();
         self.cpu_texts.clear();
         self.cpu_mesh_verts.clear();
         self.cpu_mesh_indices.clear();
 
-        let mut sorted_indices: Vec<usize> = (0..layers.len()).collect();
-        sorted_indices.sort_by_key(|&i| (layers[i].sort_key, layers[i].layer_id));
+        let already_sorted = layers
+            .windows(2)
+            .all(|w| (w[0].sort_key, w[0].layer_id) <= (w[1].sort_key, w[1].layer_id));
+        let sorted_indices: Option<Vec<usize>> = if already_sorted {
+            None
+        } else {
+            let mut idxs: Vec<usize> = (0..layers.len()).collect();
+            idxs.sort_by_key(|&i| (layers[i].sort_key, layers[i].layer_id));
+            Some(idxs)
+        };
 
         // Grow atlases before computing any UVs. A later heading can resize the atlas
         // used by an earlier layer. Upload once per font, even for staggered menus.
@@ -2407,13 +2654,13 @@ impl FrameRenderer {
             }
         }
 
-        // Shape every text run once, rasterize all referenced glyphs across font atlases,
-        // and upload any dirty atlases before emitting UVs.
-        let mut staged_layouts: HashMap<usize, (ShapedTextLayout, [f32; 2])> =
+        // Shape every text run once (using bounded layout cache), rasterize all referenced glyphs
+        // across font atlases, and upload any dirty atlases before emitting UVs.
+        let mut staged_layouts: HashMap<usize, Arc<(ShapedTextLayout, [f32; 2])>> =
             HashMap::with_capacity(all_texts.len());
         for run in &all_texts {
-            let (shaped, eff_scale) = layout_text_run(&self.fonts, run);
-            for g in &shaped.glyphs {
+            let layout = self.get_or_layout_text_run(run);
+            for g in &layout.0.glyphs {
                 let fid = if self.fonts.contains_key(&FontId(g.font_id)) {
                     FontId(g.font_id)
                 } else {
@@ -2441,26 +2688,48 @@ impl FrameRenderer {
                     }
                 }
             }
-            staged_layouts.insert(std::ptr::from_ref(*run) as usize, (shaped, eff_scale));
+            staged_layouts.insert(std::ptr::from_ref(*run) as usize, layout);
         }
         for font in self.fonts.values_mut().filter(|f| f.atlas.dirty) {
             font.atlas.dirty = false;
-            let data = TextureData {
-                width: font.atlas.width,
-                height: font.atlas.height,
-                rgba: std::mem::take(&mut font.atlas.rgba),
-            };
-            font.tex = upload_texture(
-                device,
-                queue,
-                &self.tex_bgl,
-                &self.sampler_linear,
-                &data,
-                "dynamic_font_atlas",
-                false,
-                self.max_texture_dim,
-            );
-            font.atlas.rgba = data.rgba;
+            if font.tex.width == font.atlas.width && font.tex.height == font.atlas.height {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &font.tex.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &font.atlas.rgba,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(font.atlas.width * 4),
+                        rows_per_image: Some(font.atlas.height),
+                    },
+                    wgpu::Extent3d {
+                        width: font.atlas.width,
+                        height: font.atlas.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            } else {
+                let data = TextureData {
+                    width: font.atlas.width,
+                    height: font.atlas.height,
+                    rgba: std::mem::take(&mut font.atlas.rgba),
+                };
+                font.tex = upload_texture(
+                    device,
+                    queue,
+                    &self.tex_bgl,
+                    &self.sampler_linear,
+                    &data,
+                    "dynamic_font_atlas",
+                    false,
+                    self.max_texture_dim,
+                );
+                font.atlas.rgba = data.rgba;
+            }
         }
 
         let mut mask_map: HashMap<(u32, i32), Vec<StagedMask>> = HashMap::new();
@@ -2502,7 +2771,9 @@ impl FrameRenderer {
         }
 
         let mut out_layers = Vec::with_capacity(layers.len());
-        for idx in sorted_indices {
+        let layer_count = layers.len();
+        for pos in 0..layer_count {
+            let idx = sorted_indices.as_ref().map_or(pos, |v| v[pos]);
             let layer = &layers[idx];
             let ops =
                 self.stage_draw_batch(&layer.sprites, &layer.meshes, &layer.texts, &staged_layouts);
@@ -2627,8 +2898,18 @@ impl FrameRenderer {
             )
         };
 
+        // Bind global uniforms once for the entire render pass and deduplicate per-draw state.
+        pass.set_bind_group(0, &self.globals_bg, &[]);
+        let mut last_scissor: Option<[u32; 4]> = None;
+        let mut last_pipeline: u8 = 0; // 1=sp_alpha, 2=sp_add, 3=ms_alpha, 4=ms_add
+        let mut last_vb_kind: u8 = 0; // 1=sprite, 2=mesh, 3=text
+        let mut last_tex_bg: *const wgpu::BindGroup = std::ptr::null();
+
         for layer in layers {
-            if let Some([x, y, w, h]) = layer.clip_rect {
+            if layer.ops.is_empty() {
+                continue;
+            }
+            let scissor = if let Some([x, y, w, h]) = layer.clip_rect {
                 let cx = x.min(tw.saturating_sub(1));
                 let cy = y.min(th.saturating_sub(1));
                 let cw = w.min(tw.saturating_sub(cx));
@@ -2636,9 +2917,13 @@ impl FrameRenderer {
                 if cw == 0 || ch == 0 {
                     continue;
                 }
-                pass.set_scissor_rect(cx, cy, cw, ch);
+                [cx, cy, cw, ch]
             } else {
-                pass.set_scissor_rect(0, 0, tw, th);
+                [0, 0, tw, th]
+            };
+            if last_scissor != Some(scissor) {
+                pass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
+                last_scissor = Some(scissor);
             }
             for op in &layer.ops {
                 match *op {
@@ -2648,20 +2933,34 @@ impl FrameRenderer {
                         instance_start,
                         instance_end,
                     } => {
-                        let pipeline = match blend {
-                            BlendMode::Alpha => sp_alpha,
-                            BlendMode::Additive => sp_add,
+                        let (pip_id, pipeline) = match blend {
+                            BlendMode::Alpha => (1u8, sp_alpha),
+                            BlendMode::Additive => (2u8, sp_add),
                         };
+                        if last_pipeline != pip_id {
+                            pass.set_pipeline(pipeline);
+                            last_pipeline = pip_id;
+                        }
                         let tex_bg = self
                             .textures
                             .get(&texture)
                             .map_or(white_bg, |t| &t.bind_group);
-                        pass.set_pipeline(pipeline);
-                        pass.set_bind_group(0, &self.globals_bg, &[]);
-                        pass.set_bind_group(1, tex_bg, &[]);
-                        pass.set_vertex_buffer(0, self.quad_vb.slice(..));
-                        pass.set_vertex_buffer(1, self.sprite_inst_vb.slice(..));
-                        pass.set_index_buffer(self.quad_ib.slice(..), wgpu::IndexFormat::Uint16);
+                        let tex_ptr = std::ptr::from_ref(tex_bg);
+                        if last_tex_bg != tex_ptr {
+                            pass.set_bind_group(1, tex_bg, &[]);
+                            last_tex_bg = tex_ptr;
+                        }
+                        if last_vb_kind != 1 {
+                            if last_vb_kind != 3 {
+                                pass.set_vertex_buffer(0, self.quad_vb.slice(..));
+                                pass.set_index_buffer(
+                                    self.quad_ib.slice(..),
+                                    wgpu::IndexFormat::Uint16,
+                                );
+                            }
+                            pass.set_vertex_buffer(1, self.sprite_inst_vb.slice(..));
+                            last_vb_kind = 1;
+                        }
                         pass.draw_indexed(0..6, 0, instance_start..instance_end);
                     }
                     DrawOp::Mesh {
@@ -2671,19 +2970,31 @@ impl FrameRenderer {
                         index_end,
                         base_vertex,
                     } => {
-                        let pipeline = match blend {
-                            BlendMode::Alpha => ms_alpha,
-                            BlendMode::Additive => ms_add,
+                        let (pip_id, pipeline) = match blend {
+                            BlendMode::Alpha => (3u8, ms_alpha),
+                            BlendMode::Additive => (4u8, ms_add),
                         };
+                        if last_pipeline != pip_id {
+                            pass.set_pipeline(pipeline);
+                            last_pipeline = pip_id;
+                        }
                         let tex_bg = self
                             .textures
                             .get(&texture)
                             .map_or(white_bg, |t| &t.bind_group);
-                        pass.set_pipeline(pipeline);
-                        pass.set_bind_group(0, &self.globals_bg, &[]);
-                        pass.set_bind_group(1, tex_bg, &[]);
-                        pass.set_vertex_buffer(0, self.mesh_vb.slice(..));
-                        pass.set_index_buffer(self.mesh_ib.slice(..), wgpu::IndexFormat::Uint32);
+                        let tex_ptr = std::ptr::from_ref(tex_bg);
+                        if last_tex_bg != tex_ptr {
+                            pass.set_bind_group(1, tex_bg, &[]);
+                            last_tex_bg = tex_ptr;
+                        }
+                        if last_vb_kind != 2 {
+                            pass.set_vertex_buffer(0, self.mesh_vb.slice(..));
+                            pass.set_index_buffer(
+                                self.mesh_ib.slice(..),
+                                wgpu::IndexFormat::Uint32,
+                            );
+                            last_vb_kind = 2;
+                        }
                         pass.draw_indexed(index_start..index_end, base_vertex, 0..1);
                     }
                     DrawOp::Text {
@@ -2691,17 +3002,31 @@ impl FrameRenderer {
                         instance_start,
                         instance_end,
                     } => {
+                        if last_pipeline != 1 {
+                            pass.set_pipeline(sp_alpha);
+                            last_pipeline = 1;
+                        }
                         let font_entry = self
                             .fonts
                             .get(&font)
                             .or_else(|| self.fonts.get(&FontId::DEFAULT));
                         let tex_bg = font_entry.map_or(white_bg, |f| &f.tex.bind_group);
-                        pass.set_pipeline(sp_alpha);
-                        pass.set_bind_group(0, &self.globals_bg, &[]);
-                        pass.set_bind_group(1, tex_bg, &[]);
-                        pass.set_vertex_buffer(0, self.quad_vb.slice(..));
-                        pass.set_vertex_buffer(1, self.text_inst_vb.slice(..));
-                        pass.set_index_buffer(self.quad_ib.slice(..), wgpu::IndexFormat::Uint16);
+                        let tex_ptr = std::ptr::from_ref(tex_bg);
+                        if last_tex_bg != tex_ptr {
+                            pass.set_bind_group(1, tex_bg, &[]);
+                            last_tex_bg = tex_ptr;
+                        }
+                        if last_vb_kind != 3 {
+                            if last_vb_kind != 1 {
+                                pass.set_vertex_buffer(0, self.quad_vb.slice(..));
+                                pass.set_index_buffer(
+                                    self.quad_ib.slice(..),
+                                    wgpu::IndexFormat::Uint16,
+                                );
+                            }
+                            pass.set_vertex_buffer(1, self.text_inst_vb.slice(..));
+                            last_vb_kind = 3;
+                        }
                         pass.draw_indexed(0..6, 0, instance_start..instance_end);
                     }
                 }
@@ -3306,9 +3631,11 @@ fn upload_texture(
         ],
     });
     GpuTexture {
-        _texture: texture,
+        texture,
         _view: view,
         bind_group,
+        width,
+        height,
     }
 }
 

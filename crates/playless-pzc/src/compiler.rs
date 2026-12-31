@@ -23,7 +23,8 @@ use crate::channel::{
     eval_continuous_track_sided, eval_discrete_track, eval_num_source,
 };
 use crate::expr::{
-    ExprAst, ExprDeps, ExprEnv, ExprValue, JudgeGrade, eval_expr, parse_expr,
+    ExprAst, ExprDeps, ExprEnv, ExprValue, JudgeGrade, ResolvedPath, eval_expr, eval_expr_bool,
+    parse_expr,
 };
 use crate::geometry::{
     EvalPath, EvalRegion, EvalShape, EvalShapeKind, Mat2D, StageLayout,
@@ -89,6 +90,32 @@ pub struct CompiledTransform {
 }
 
 impl CompiledTransform {
+    pub fn resolve_paths(&mut self, var_index: &HashMap<String, usize>) {
+        if let Some(p) = &mut self.position {
+            p.resolve_paths(var_index);
+        }
+        if let Some(r) = &mut self.rotation {
+            r.resolve_paths(var_index);
+        }
+        if let Some(s) = &mut self.scale {
+            s.resolve_paths(var_index);
+        }
+        if let Some(a) = &mut self.anchor {
+            a.resolve_paths(var_index);
+        }
+        if let Some(k) = &mut self.skew_x {
+            k.resolve_paths(var_index);
+        }
+    }
+
+    pub fn is_const_identity(&self) -> bool {
+        self.position.is_none()
+            && self.rotation.is_none()
+            && self.scale.is_none()
+            && self.anchor.is_none()
+            && self.skew_x.is_none()
+    }
+
     pub fn compile(t: &TransformSpec, ptr: &str) -> Result<Self, Diagnostic> {
         let map_err = |field: &str, e: String| {
             Diagnostic::error(DiagnosticStage::Semantic, format!("{ptr}/{field}"), e)
@@ -127,17 +154,38 @@ impl CompiledTransform {
         tctx: &TrackSampleCtx,
         env: &dyn ExprEnv,
     ) -> Result<EvaluatedTransform, String> {
+        let (position, scale) = self.eval_pos_scale(tctx, env)?;
+        self.eval_rest_with_pos_scale(position, scale, tctx, env)
+    }
+
+    #[inline]
+    pub fn eval_pos_scale(
+        &self,
+        tctx: &TrackSampleCtx,
+        env: &dyn ExprEnv,
+    ) -> Result<([f64; 2], [f64; 2]), String> {
         let position = match &self.position {
             Some(p) => p.eval(tctx, env)?,
             None => [0.0, 0.0],
         };
-        let rotation = match &self.rotation {
-            Some(r) => r.eval(tctx, env)?,
-            None => 0.0,
-        };
         let scale = match &self.scale {
             Some(s) => s.eval(tctx, env)?,
             None => [1.0, 1.0],
+        };
+        Ok((position, scale))
+    }
+
+    #[inline]
+    pub fn eval_rest_with_pos_scale(
+        &self,
+        position: [f64; 2],
+        scale: [f64; 2],
+        tctx: &TrackSampleCtx,
+        env: &dyn ExprEnv,
+    ) -> Result<EvaluatedTransform, String> {
+        let rotation = match &self.rotation {
+            Some(r) => r.eval(tctx, env)?,
+            None => 0.0,
         };
         let anchor = match &self.anchor {
             Some(a) => a.eval(tctx, env)?,
@@ -202,6 +250,25 @@ pub enum CompiledStageAspect {
     StrictList(CompiledRatios),
 }
 
+impl CompiledStageAspect {
+    #[inline]
+    pub fn uses_expr(&self) -> bool {
+        match self {
+            Self::DefaultRange => false,
+            Self::Continuous { min, max } => {
+                matches!(min, CompiledSource::Expr(_)) || matches!(max, CompiledSource::Expr(_))
+            }
+            Self::StrictList(r) => match r {
+                CompiledRatios::Expr(_) => true,
+                CompiledRatios::Track(_) => false,
+                CompiledRatios::List(items) => {
+                    items.iter().any(|s| matches!(s, CompiledSource::Expr(_)))
+                }
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum CompiledRatios {
     List(Vec<CompiledSource<f64>>),
@@ -226,6 +293,39 @@ pub enum CompiledTypedProperty {
 }
 
 impl CompiledTypedProperty {
+    pub fn resolve_paths(&mut self, var_index: &HashMap<String, usize>) {
+        match self {
+            Self::Number(n) => n.resolve_paths(var_index),
+            Self::Vec2(v) => v.resolve_paths(var_index),
+            Self::Vec3(arr) => {
+                for n in arr {
+                    n.resolve_paths(var_index);
+                }
+            }
+            Self::Vec4(arr) => {
+                for n in arr {
+                    n.resolve_paths(var_index);
+                }
+            }
+            Self::Color(c) => c.resolve_paths(var_index),
+            Self::Int(s) => s.resolve_paths(var_index),
+            Self::Bool(s) => s.resolve_paths(var_index),
+            Self::Text(s) => s.resolve_paths(var_index),
+            Self::Asset(s) => s.resolve_paths(var_index),
+            Self::Region(s) => s.resolve_paths(var_index),
+            Self::Ratio(s) => s.resolve_paths(var_index),
+            Self::Ratios(r) => match r {
+                CompiledRatios::List(items) => {
+                    for it in items {
+                        it.resolve_paths(var_index);
+                    }
+                }
+                CompiledRatios::Expr(ast) => ast.resolve_paths(var_index),
+                CompiledRatios::Track(_) => {}
+            },
+        }
+    }
+
     pub fn compile(prop: &TypedProperty, ptr: &str) -> Result<Self, Diagnostic> {
         let err = |e: String| Diagnostic::error(DiagnosticStage::Semantic, ptr, e);
         Ok(match prop {
@@ -297,6 +397,8 @@ pub struct CompiledNoteInfo {
     pub until_ns: Option<i64>,
     pub until_beat_f64: Option<f64>,
     pub scroll_id: Option<String>,
+    /// Pre-resolved dense index into [`CompiledProject::scrolls_vec`], or `None` for default scroll.
+    pub scroll_idx: Option<usize>,
     pub at_scroll_pos: f64,
     pub until_scroll_pos: Option<f64>,
     pub playable: bool,
@@ -360,6 +462,15 @@ impl CompiledPlayback {
                         return Ok(ExprValue::Number(self.auto_p));
                     }
                     self.inner.resolve_path(segs)
+                }
+                fn resolve_fast(
+                    &self,
+                    path: crate::expr::ResolvedPath,
+                ) -> Result<ExprValue, String> {
+                    if path == crate::expr::ResolvedPath::AutoProgress {
+                        return Ok(ExprValue::Number(self.auto_p));
+                    }
+                    self.inner.resolve_fast(path)
                 }
                 fn resolve_path_shape(&self, shape_id: &str) -> Result<Arc<EvalPath>, String> {
                     self.inner.resolve_path_shape(shape_id)
@@ -615,18 +726,116 @@ pub struct CompiledAnimator {
 }
 
 #[derive(Clone, Debug)]
+pub enum CompiledShapeKind {
+    Empty,
+    Plane,
+    Strip {
+        axis: crate::ast::Axis,
+        half_width: CompiledNumber,
+        edge: crate::ast::EdgeKind,
+    },
+    HalfPlane {
+        normal: CompiledVec2,
+        offset: CompiledNumber,
+        edge: crate::ast::EdgeKind,
+    },
+    Rect {
+        size: CompiledVec2,
+        edge: crate::ast::EdgeKind,
+    },
+    Circle {
+        radius: CompiledNumber,
+        edge: crate::ast::EdgeKind,
+    },
+    Polygon {
+        points: Vec<CompiledVec2>,
+        fill_rule: crate::ast::FillRule,
+        edge: crate::ast::EdgeKind,
+    },
+    Path {
+        start: CompiledVec2,
+        segments: Vec<(Option<[CompiledVec2; 2]>, CompiledVec2)>,
+        closed: bool,
+        fill_rule: crate::ast::FillRule,
+        edge: crate::ast::EdgeKind,
+    },
+    StrokePath {
+        path: String,
+        radius: CompiledNumber,
+        edge: crate::ast::EdgeKind,
+    },
+    Use {
+        source: String,
+    },
+    Union {
+        inputs: Vec<String>,
+    },
+    Intersect {
+        inputs: Vec<String>,
+    },
+    Subtract {
+        inputs: Vec<String>,
+    },
+    Xor {
+        inputs: Vec<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct CompiledShape {
+    pub transform: CompiledTransform,
+    pub kind: CompiledShapeKind,
+    /// Pre-evaluated constant shape when neither transform nor geometry depends on time or vars.
+    pub const_eval: Option<Arc<EvalShape>>,
+}
+
+/// Reusable per-frame evaluation scratch buffers eliminating per-frame heap churn.
+#[derive(Clone, Debug, Default)]
+pub struct SceneEvalScratch {
+    pub stage: StageLayout,
+    pub var_values: Vec<Option<ExprValue>>,
+    pub var_gen: Vec<u64>,
+    pub single_gen: u64,
+    pub scroll_pos_now: Vec<f64>,
+    pub default_scroll_now: f64,
+    pub poses: Vec<EvaluatedNodePose>,
+    pub pose_ready: Vec<bool>,
+    pub base_snapshot: Vec<EvaluatedNodePose>,
+    pub beat: f64,
+    pub time_sec: f64,
+    pub vp_aspect: f64,
+}
+
+#[derive(Clone, Debug)]
 pub struct CompiledProject {
     pub project: PzcProject,
     pub timeline: PhizoneTimeline,
     pub stage_aspect: CompiledStageAspect,
     pub vars: BTreeMap<String, CompiledTypedProperty>,
     pub var_order: Vec<String>,
+    pub var_index: HashMap<String, usize>,
+    pub var_props_ordered: Vec<CompiledTypedProperty>,
+    pub var_tainted_flags: Vec<bool>,
+    pub var_needs_nodes: Vec<bool>,
+    pub any_var_needs_nodes: bool,
+    pub var_direct_deps: Vec<Vec<usize>>,
     pub scrolls: BTreeMap<String, CompiledScroll>,
+    pub scroll_index: HashMap<String, usize>,
+    pub scrolls_vec: Vec<CompiledScroll>,
     pub default_scroll: CompiledScroll,
+    pub compiled_shapes: HashMap<String, CompiledShape>,
     pub nodes: Vec<CompiledNode>,
     pub node_index: HashMap<String, usize>,
     pub topo_order: Vec<usize>,
     pub animators: Vec<CompiledAnimator>,
+    pub has_member_animators: bool,
+    pub has_path_point_animators: bool,
+    pub node_has_cluster_animator: Vec<bool>,
+    pub node_referenced_by_others: Vec<bool>,
+    pub node_reads_other_nodes: Vec<bool>,
+    pub node_transform_var_deps: Vec<Vec<usize>>,
+    pub node_can_defer_note_eval: Vec<bool>,
+    pub hud_node_indices: Vec<(String, usize)>,
     pub static_events: Vec<CompiledStaticEvent>,
     pub signal_names: BTreeSet<String>,
     pub gates: Vec<CompiledGate>,
@@ -1424,6 +1633,7 @@ impl CompiledProject {
                     until_ns,
                     until_beat_f64,
                     scroll_id: scroll.clone(),
+                    scroll_idx: None,
                     at_scroll_pos,
                     until_scroll_pos,
                     playable: *playable,
@@ -1930,18 +2140,35 @@ impl CompiledProject {
             }
         };
 
-        Ok(Self {
+        let mut compiled = Self {
             project,
             timeline,
             stage_aspect,
             vars: compiled_vars,
             var_order,
+            var_index: HashMap::new(),
+            var_props_ordered: Vec::new(),
+            var_tainted_flags: Vec::new(),
+            var_needs_nodes: Vec::new(),
+            any_var_needs_nodes: false,
+            var_direct_deps: Vec::new(),
             scrolls: compiled_scrolls,
+            scroll_index: HashMap::new(),
+            scrolls_vec: Vec::new(),
             default_scroll: CompiledScroll::default_phigros(),
+            compiled_shapes: HashMap::new(),
             nodes: compiled_nodes,
             node_index,
             topo_order,
             animators: compiled_animators,
+            has_member_animators: false,
+            has_path_point_animators: false,
+            node_has_cluster_animator: Vec::new(),
+            node_referenced_by_others: Vec::new(),
+            node_reads_other_nodes: Vec::new(),
+            node_transform_var_deps: Vec::new(),
+            node_can_defer_note_eval: Vec::new(),
+            hud_node_indices: Vec::new(),
             static_events,
             signal_names,
             gates: compiled_gates,
@@ -1949,7 +2176,411 @@ impl CompiledProject {
             score_expr,
             diagnostics,
             var_tainted_by_signal,
-        })
+        };
+        compiled.rebuild_eval_cache();
+        Ok(compiled)
+    }
+
+    /// Rebuilds dense variable/scroll indices, pre-compiled shapes, resolved AST paths, and
+    /// static fast-path dependency metadata.
+    pub(crate) fn rebuild_eval_cache(&mut self) {
+        self.var_index.clear();
+        self.var_props_ordered.clear();
+        self.var_tainted_flags.clear();
+        self.var_needs_nodes.clear();
+        self.var_direct_deps.clear();
+
+        self.var_index.reserve(self.var_order.len());
+        for (i, vid) in self.var_order.iter().enumerate() {
+            self.var_index.insert(vid.clone(), i);
+        }
+        self.var_props_ordered.reserve(self.var_order.len());
+        self.var_tainted_flags.reserve(self.var_order.len());
+        self.var_needs_nodes.reserve(self.var_order.len());
+        self.var_direct_deps.reserve(self.var_order.len());
+
+        let mut referenced_nodes: Vec<bool> = vec![false; self.nodes.len()];
+        for n in &self.nodes {
+            if let Some(p) = n.parent_idx {
+                referenced_nodes[p] = true;
+            }
+        }
+
+        for vid in &self.var_order {
+            let mut prop = self.vars[vid].clone();
+            prop.resolve_paths(&self.var_index);
+            self.vars.insert(vid.clone(), prop.clone());
+            self.var_props_ordered.push(prop);
+            self.var_tainted_flags
+                .push(self.var_tainted_by_signal.contains(vid));
+            let deps = self
+                .project
+                .vars
+                .get(vid)
+                .and_then(|spec| collect_typed_prop_deps(spec, "").ok())
+                .unwrap_or_default();
+            let mut needs_nodes = !deps.nodes.is_empty() || !deps.shapes.is_empty();
+            if let Some(TypedProperty::Region(rsrc)) = self.project.vars.get(vid) {
+                let mut check_space = |space: Option<&str>| {
+                    if let Some(nid) = space
+                        && nid != "stage"
+                        && nid != "self"
+                        && nid != "hit"
+                        && let Some(&nidx) = self.node_index.get(nid)
+                    {
+                        referenced_nodes[nidx] = true;
+                        needs_nodes = true;
+                    }
+                };
+                match rsrc {
+                    Source::Const(lit) => check_space(lit.space.as_deref()),
+                    Source::Track(tr) => {
+                        for k in &tr.keys {
+                            check_space(k.value.space.as_deref());
+                        }
+                    }
+                    Source::Expr(_) => {}
+                }
+            }
+            for (nid, _) in &deps.nodes {
+                if let Some(&idx) = self.node_index.get(nid) {
+                    referenced_nodes[idx] = true;
+                }
+            }
+            let mut vdeps: Vec<usize> = deps
+                .vars
+                .iter()
+                .filter_map(|v| self.var_index.get(v).copied())
+                .collect();
+            vdeps.sort_unstable();
+            vdeps.dedup();
+            if vdeps.iter().any(|&dep| self.var_needs_nodes.get(dep).copied().unwrap_or(false)) {
+                needs_nodes = true;
+            }
+            self.var_needs_nodes.push(needs_nodes);
+            self.var_direct_deps.push(vdeps);
+        }
+        self.any_var_needs_nodes = self.var_needs_nodes.iter().any(|&b| b);
+
+        // Dense scroll table.
+        self.scroll_index.clear();
+        self.scrolls_vec.clear();
+        for (sid, sc) in &self.scrolls {
+            let idx = self.scrolls_vec.len();
+            self.scroll_index.insert(sid.clone(), idx);
+            self.scrolls_vec.push(sc.clone());
+        }
+
+        // Pre-compile shapes & cache constant shapes.
+        self.compiled_shapes.clear();
+        for (sid, spec) in &self.project.shapes {
+            if let Ok(mut cs) = compile_shape_spec(spec) {
+                resolve_shape_paths(&mut cs, &self.var_index);
+                self.compiled_shapes.insert(sid.clone(), cs);
+            }
+            let sdeps = collect_shape_spec_deps(spec);
+            for (nid, _) in &sdeps.nodes {
+                if let Some(&idx) = self.node_index.get(nid) {
+                    referenced_nodes[idx] = true;
+                }
+            }
+        }
+        // Populate constant cached shapes in dependency order (simple fixpoint).
+        let shape_ids: Vec<String> = self.compiled_shapes.keys().cloned().collect();
+        for _ in 0..4 {
+            let mut changed = false;
+            for sid in &shape_ids {
+                if self.compiled_shapes[sid].const_eval.is_some() {
+                    continue;
+                }
+                if let Some(ev) = try_eval_const_shape(&self.compiled_shapes, sid) {
+                    self.compiled_shapes.get_mut(sid).unwrap().const_eval = Some(ev);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Animator flags & membership.
+        self.has_member_animators = self
+            .animators
+            .iter()
+            .any(|a| a.sample == AnimatorSample::Member);
+        self.has_path_point_animators = self
+            .animators
+            .iter()
+            .any(|a| a.sample == AnimatorSample::PathPoint);
+        let mut in_member_anim = vec![false; self.nodes.len()];
+        self.node_has_cluster_animator = vec![false; self.nodes.len()];
+        for anim in &mut self.animators {
+            for sel in &mut anim.selectors {
+                sel.weight.resolve_paths(&self.var_index);
+            }
+            for op in &mut anim.ops {
+                op.value.resolve_paths(&self.var_index);
+            }
+            match anim.sample {
+                AnimatorSample::Member => {
+                    for &(ni, _) in &anim.members {
+                        if ni < in_member_anim.len() {
+                            in_member_anim[ni] = true;
+                        }
+                    }
+                }
+                AnimatorSample::Cluster => {
+                    for &(ni, _) in &anim.members {
+                        if ni < self.node_has_cluster_animator.len() {
+                            self.node_has_cluster_animator[ni] = true;
+                        }
+                    }
+                }
+                AnimatorSample::PathPoint => {}
+            }
+        }
+
+        // Collect all cross-node references from gates, hooks, animators, and nodes.
+        for g in &self.project.rules.gates {
+            if let Ok(d) = collect_source_deps_region(&g.region, "") {
+                for (nid, _) in &d.nodes {
+                    if let Some(&idx) = self.node_index.get(nid) {
+                        referenced_nodes[idx] = true;
+                    }
+                }
+            }
+        }
+        for hk in &self.project.rules.hooks {
+            if let Some(nid) = &hk.note
+                && let Some(&idx) = self.node_index.get(nid)
+            {
+                referenced_nodes[idx] = true;
+            }
+            if let Some(BoolOrExpr::Expr(s)) = &hk.when
+                && let Ok(ast) = parse_expr(s)
+                && let Ok(d) = ExprDeps::collect(&ast)
+            {
+                for (nid, _) in &d.nodes {
+                    if let Some(&idx) = self.node_index.get(nid) {
+                        referenced_nodes[idx] = true;
+                    }
+                }
+            }
+        }
+        for anim_spec in &self.project.animators {
+            for sel in &anim_spec.selectors {
+                if let Ok(d) = collect_p_number_deps(&sel.weight, "") {
+                    for (nid, _) in &d.nodes {
+                        if let Some(&idx) = self.node_index.get(nid) {
+                            referenced_nodes[idx] = true;
+                        }
+                    }
+                }
+            }
+            for op in &anim_spec.ops {
+                if let Ok(d) = collect_typed_prop_deps(&op.value, "") {
+                    for (nid, _) in &d.nodes {
+                        if let Some(&idx) = self.node_index.get(nid) {
+                            referenced_nodes[idx] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let n_nodes = self.nodes.len();
+        self.node_reads_other_nodes = vec![false; n_nodes];
+        self.node_transform_var_deps = vec![Vec::new(); n_nodes];
+        self.hud_node_indices.clear();
+        let mut visible_uses_self = vec![false; n_nodes];
+
+        for i in 0..n_nodes {
+            let spec = &self.project.nodes[i];
+            if let NodeKindSpec::Hud { slot } = &spec.kind {
+                self.hud_node_indices.push((slot.clone(), i));
+            }
+            // Mark nodes referenced by this node's masks/regions/expressions.
+            for m in &spec.masks {
+                match m {
+                    MaskSpec::Clip { region, .. } | MaskSpec::Mask { region, .. } => {
+                        if let Ok(d) = collect_source_deps_region(region, "") {
+                            for (nid, _) in &d.nodes {
+                                if let Some(&idx) = self.node_index.get(nid) {
+                                    referenced_nodes[idx] = true;
+                                }
+                            }
+                        }
+                    }
+                    MaskSpec::Alpha { source, .. } | MaskSpec::Luma { source, .. } => {
+                        if let Some(&idx) = self.node_index.get(source) {
+                            referenced_nodes[idx] = true;
+                        }
+                    }
+                }
+            }
+            if let Some(Source::Expr(s)) = &spec.visible
+                && let Ok(ast) = parse_expr(s)
+                && let Ok(d) = ExprDeps::collect(&ast)
+            {
+                visible_uses_self[i] = !d.self_props.is_empty();
+                for (nid, _) in &d.nodes {
+                    if let Some(&idx) = self.node_index.get(nid) {
+                        referenced_nodes[idx] = true;
+                    }
+                }
+            }
+
+            // Collect transform + note multiplier/offset + feedback deps for targeted single-node eval.
+            let mut tdeps = collect_transform_deps(&spec.transform, "").unwrap_or_default();
+            if let NodeKindSpec::Note {
+                multiplier,
+                offset,
+                feedback,
+                ..
+            } = &spec.kind
+            {
+                if let Some(m) = multiplier
+                    && let Ok(d) = collect_p_number_deps(m, "")
+                {
+                    tdeps.merge(&d);
+                }
+                if let Some(o) = offset
+                    && let Ok(d) = collect_p_number_deps(o, "")
+                {
+                    tdeps.merge(&d);
+                }
+                if let Some(z) = &feedback.z_index
+                    && let Ok(d) = collect_p_number_deps(z, "")
+                {
+                    tdeps.merge(&d);
+                }
+                if let Some(c) = &feedback.tint
+                    && let Ok(d) = collect_p_color_deps(c, "")
+                {
+                    tdeps.merge(&d);
+                }
+            }
+            for (nid, _) in &tdeps.nodes {
+                if let Some(&idx) = self.node_index.get(nid) {
+                    referenced_nodes[idx] = true;
+                }
+            }
+            self.node_reads_other_nodes[i] = !tdeps.nodes.is_empty()
+                || !tdeps.shapes.is_empty()
+                || !tdeps.self_props.is_empty()
+                || !tdeps.parent_props.is_empty();
+            let mut vdeps: Vec<usize> = tdeps
+                .vars
+                .iter()
+                .filter_map(|v| self.var_index.get(v).copied())
+                .collect();
+            vdeps.sort_unstable();
+            vdeps.dedup();
+            self.node_transform_var_deps[i] = vdeps;
+
+            // Also scan remaining node props for node.<id> references.
+            let mut other_deps = ExprDeps::default();
+            if let Some(z) = &spec.z_index
+                && let Ok(d) = collect_p_number_deps(z, "")
+            {
+                other_deps.merge(&d);
+            }
+            if let Some(o) = &spec.opacity
+                && let Ok(d) = collect_p_number_deps(o, "")
+            {
+                other_deps.merge(&d);
+            }
+            if let Some(c) = &spec.tint
+                && let Ok(d) = collect_p_color_deps(c, "")
+            {
+                other_deps.merge(&d);
+            }
+            if let NodeKindSpec::Shape { geometry, .. } = &spec.kind
+                && let Ok(d) = collect_source_deps_region(geometry, "")
+            {
+                other_deps.merge(&d);
+            }
+            for (nid, _) in &other_deps.nodes {
+                if let Some(&idx) = self.node_index.get(nid) {
+                    referenced_nodes[idx] = true;
+                }
+            }
+        }
+
+        // Resolve AST paths & scroll_idx on every compiled node.
+        let var_index = &self.var_index;
+        let scroll_index = &self.scroll_index;
+        for cn in &mut self.nodes {
+            resolve_compiled_node_paths(cn, var_index, scroll_index);
+        }
+
+        self.node_referenced_by_others = referenced_nodes;
+        self.node_can_defer_note_eval = (0..n_nodes)
+            .map(|i| {
+                let cn = &self.nodes[i];
+                cn.note.is_some()
+                    && !self.node_referenced_by_others[i]
+                    && cn.masks.is_empty()
+                    && cn.effects.is_empty()
+                    && !in_member_anim[i]
+                    && !visible_uses_self[i]
+            })
+            .collect();
+    }
+
+    pub(crate) fn resolve_fast_patched_node(&mut self, idx: usize) {
+        let var_index = &self.var_index;
+        let scroll_index = &self.scroll_index;
+        resolve_compiled_node_paths(&mut self.nodes[idx], var_index, scroll_index);
+        // Refresh single-node transform var deps for the patched node.
+        let spec = &self.project.nodes[idx];
+        let mut tdeps = collect_transform_deps(&spec.transform, "").unwrap_or_default();
+        if let NodeKindSpec::Note {
+            multiplier,
+            offset,
+            feedback,
+            ..
+        } = &spec.kind
+        {
+            if let Some(m) = multiplier
+                && let Ok(d) = collect_p_number_deps(m, "")
+            {
+                tdeps.merge(&d);
+            }
+            if let Some(o) = offset
+                && let Ok(d) = collect_p_number_deps(o, "")
+            {
+                tdeps.merge(&d);
+            }
+            if let Some(z) = &feedback.z_index
+                && let Ok(d) = collect_p_number_deps(z, "")
+            {
+                tdeps.merge(&d);
+            }
+            if let Some(c) = &feedback.tint
+                && let Ok(d) = collect_p_color_deps(c, "")
+            {
+                tdeps.merge(&d);
+            }
+        }
+        self.node_reads_other_nodes[idx] = !tdeps.nodes.is_empty()
+            || !tdeps.shapes.is_empty()
+            || !tdeps.self_props.is_empty()
+            || !tdeps.parent_props.is_empty();
+        let mut vdeps: Vec<usize> = tdeps
+            .vars
+            .iter()
+            .filter_map(|v| self.var_index.get(v).copied())
+            .collect();
+        vdeps.sort_unstable();
+        vdeps.dedup();
+        self.node_transform_var_deps[idx] = vdeps;
+    }
+
+    #[inline]
+    pub fn scroll_by_idx(&self, idx: Option<usize>) -> &CompiledScroll {
+        idx.and_then(|i| self.scrolls_vec.get(i))
+            .unwrap_or(&self.default_scroll)
     }
 
     pub fn scroll_for(&self, id: Option<&str>) -> &CompiledScroll {
@@ -1964,6 +2595,20 @@ impl CompiledProject {
         output_px: [f64; 2],
         rule_snap: &RuleEvalSnapshot,
     ) -> Result<StageLayout, String> {
+        let wo = output_px[0].max(1.0);
+        let ho = output_px[1].max(1.0);
+        let design = self.project.stage.design;
+
+        // Fast path: DefaultRange requires neither timeline lookup nor variable evaluation.
+        if matches!(self.stage_aspect, CompiledStageAspect::DefaultRange) {
+            return StageLayout::solve_continuous(
+                [wo, ho],
+                design,
+                crate::geometry::DEFAULT_MIN_ASPECT,
+                crate::geometry::DEFAULT_MAX_ASPECT,
+            );
+        }
+
         let time_sec = time_ns as f64 / 1_000_000_000.0;
         let beat = self.timeline.beat_at_ns(time_ns);
         let tctx = TrackSampleCtx {
@@ -1971,19 +2616,21 @@ impl CompiledProject {
             second: time_sec,
             ..TrackSampleCtx::default()
         };
-        let wo = output_px[0].max(1.0);
-        let ho = output_px[1].max(1.0);
         let vp_aspect = wo / ho;
 
         let empty_nodes = Vec::new();
-        let vars_vals = self.eval_pure_vars_before_stage(&tctx, vp_aspect, rule_snap)?;
+        let vars_vals = if self.stage_aspect.uses_expr() {
+            self.eval_pure_vars_before_stage(&tctx, vp_aspect, rule_snap)?
+        } else {
+            BTreeMap::new()
+        };
         let env = ProjectEvalEnv {
             compiled: self,
             tctx,
             stage: None,
             viewport_aspect: vp_aspect,
             rule_snap,
-            var_values: &vars_vals,
+            var_values: VarLookup::Map(&vars_vals),
             node_poses: PoseView::Partial(&empty_nodes),
             self_idx: None,
             parent_idx: None,
@@ -1993,14 +2640,8 @@ impl CompiledProject {
             hit_space: None,
         };
 
-        let design = self.project.stage.design;
         match &self.stage_aspect {
-            CompiledStageAspect::DefaultRange => StageLayout::solve_continuous(
-                [wo, ho],
-                design,
-                crate::geometry::DEFAULT_MIN_ASPECT,
-                crate::geometry::DEFAULT_MAX_ASPECT,
-            ),
+            CompiledStageAspect::DefaultRange => unreachable!(),
             CompiledStageAspect::Continuous { min, max } => {
                 let min_v = eval_num_source(min, &tctx, &env, false)?;
                 let max_v = eval_num_source(max, &tctx, &env, false)?;
@@ -2021,19 +2662,18 @@ impl CompiledProject {
     ) -> Result<BTreeMap<String, ExprValue>, String> {
         let mut out = BTreeMap::new();
         let empty_nodes = Vec::new();
-        for vid in &self.var_order {
-            if self.var_tainted_by_signal.contains(vid) {
+        for (i, vid) in self.var_order.iter().enumerate() {
+            if self.var_tainted_flags[i] || self.var_needs_nodes[i] {
                 continue;
             }
-            let prop = &self.vars[vid];
-            // Skip vars that require stage or nodes (like `vars.frame` placed on a node).
+            let prop = &self.var_props_ordered[i];
             let env = ProjectEvalEnv {
                 compiled: self,
                 tctx: *tctx,
                 stage: None,
                 viewport_aspect,
                 rule_snap,
-                var_values: &out,
+                var_values: VarLookup::Map(&out),
                 node_poses: PoseView::Partial(&empty_nodes),
                 self_idx: None,
                 parent_idx: None,
@@ -2063,6 +2703,29 @@ impl CompiledProject {
         ),
         String,
     > {
+        let mut scratch = SceneEvalScratch::default();
+        self.eval_scene_with_scratch(time_ns, output_px, rule_snap, false, &mut scratch)?;
+        let mut var_map = BTreeMap::new();
+        for (i, vid) in self.var_order.iter().enumerate() {
+            if let Some(v) = scratch.var_values[i].take() {
+                var_map.insert(vid.clone(), v);
+            }
+        }
+        Ok((scratch.stage, var_map, scratch.poses))
+    }
+
+    /// Evaluates the scene into reusable [`SceneEvalScratch`] buffers with zero per-frame heap
+    /// churn. When `skip_deferrable_notes` is `true`, pure leaf note nodes whose poses are never
+    /// read by any other node, variable, mask, effect, or animator are skipped so the caller can
+    /// lazily evaluate only live/visible notes via [`Self::eval_deferred_note_if_visible`].
+    pub fn eval_scene_with_scratch(
+        &self,
+        time_ns: i64,
+        output_px: [f64; 2],
+        rule_snap: &RuleEvalSnapshot,
+        skip_deferrable_notes: bool,
+        scratch: &mut SceneEvalScratch,
+    ) -> Result<(), String> {
         let stage = self.eval_stage_layout(time_ns, output_px, rule_snap)?;
         let time_sec = time_ns as f64 / 1_000_000_000.0;
         let beat = self.timeline.beat_at_ns(time_ns);
@@ -2073,23 +2736,40 @@ impl CompiledProject {
         };
         let vp_aspect = stage.output_px[0] / stage.output_px[1];
 
-        let mut var_values: BTreeMap<String, ExprValue> = BTreeMap::new();
-        let mut node_poses: Vec<Option<EvaluatedNodePose>> = vec![None; self.nodes.len()];
+        scratch.stage = stage;
+        scratch.beat = beat;
+        scratch.time_sec = time_sec;
+        scratch.vp_aspect = vp_aspect;
 
-        // Pass 1: evaluate vars that do not depend on nodes yet.
-        for vid in &self.var_order {
-            if rule_snap.rule_mode && self.var_tainted_by_signal.contains(vid) {
+        let n_vars = self.var_props_ordered.len();
+        scratch.var_values.clear();
+        scratch.var_values.resize(n_vars, None);
+
+        let n_nodes = self.nodes.len();
+        if scratch.poses.len() != n_nodes {
+            scratch.poses.resize_with(n_nodes, default_evaluated_pose);
+        }
+        scratch.pose_ready.clear();
+        scratch.pose_ready.resize(n_nodes, false);
+
+        // Pass 1: evaluate vars that do not depend on nodes.
+        let mut any_deferred_var = self.any_var_needs_nodes;
+        for i in 0..n_vars {
+            if self.var_needs_nodes[i] {
                 continue;
             }
-            let prop = &self.vars[vid];
+            if rule_snap.rule_mode && self.var_tainted_flags[i] {
+                continue;
+            }
+            let prop = &self.var_props_ordered[i];
             let env = ProjectEvalEnv {
                 compiled: self,
                 tctx: base_tctx,
                 stage: Some(stage),
                 viewport_aspect: vp_aspect,
                 rule_snap,
-                var_values: &var_values,
-                node_poses: PoseView::Partial(&node_poses),
+                var_values: VarLookup::Dense(&scratch.var_values),
+                node_poses: PoseView::ReadyFlagged(&scratch.poses, &scratch.pose_ready),
                 self_idx: None,
                 parent_idx: None,
                 base_pose: None,
@@ -2098,19 +2778,30 @@ impl CompiledProject {
                 hit_space: None,
             };
             if let Ok(v) = eval_typed_prop(prop, &base_tctx, &env, None) {
-                var_values.insert(vid.clone(), v);
+                scratch.var_values[i] = Some(v);
+            } else {
+                any_deferred_var = true;
             }
         }
 
-        // Pre-compute current scroll position ONCE per unique scroll per frame (O(S) instead of O(N)).
-        let default_scroll_now = self.default_scroll.position_at(time_sec, &self.timeline);
-        let mut scroll_pos_now: HashMap<&str, f64> = HashMap::with_capacity(self.scrolls.len());
-        for (sid, sc) in &self.scrolls {
-            scroll_pos_now.insert(sid.as_str(), sc.position_at(time_sec, &self.timeline));
+        // Pre-compute current scroll position ONCE per unique scroll per frame (O(S)).
+        let beat_at_sec = self.timeline.beat_at_sec(time_sec);
+        scratch.default_scroll_now = self
+            .default_scroll
+            .position_at_sec_beat(time_sec, beat_at_sec);
+        scratch.scroll_pos_now.clear();
+        scratch.scroll_pos_now.reserve(self.scrolls_vec.len());
+        for sc in &self.scrolls_vec {
+            scratch
+                .scroll_pos_now
+                .push(sc.position_at_sec_beat(time_sec, beat_at_sec));
         }
 
         // Pass 2: evaluate nodes in topological order (parents before children).
         for &idx in &self.topo_order {
+            if skip_deferrable_notes && self.node_can_defer_note_eval[idx] {
+                continue;
+            }
             let cn = &self.nodes[idx];
             let mut tctx = base_tctx;
             let mut note_distance = 0.0;
@@ -2119,10 +2810,567 @@ impl CompiledProject {
                 note_delta_beat = note.at_beat_f64 - beat;
                 tctx.delta_beat = note_delta_beat;
                 let now_pos = note
-                    .scroll_id
-                    .as_deref()
-                    .and_then(|sid| scroll_pos_now.get(sid).copied())
-                    .unwrap_or(default_scroll_now);
+                    .scroll_idx
+                    .map(|si| scratch.scroll_pos_now[si])
+                    .unwrap_or(scratch.default_scroll_now);
+                let base_dist = note.at_scroll_pos - now_pos;
+                let mult = match &note.multiplier {
+                    Some(CompiledNumber::Source(CompiledSource::Const(v))) => *v,
+                    Some(m) => {
+                        let env = ProjectEvalEnv {
+                            compiled: self,
+                            tctx,
+                            stage: Some(stage),
+                            viewport_aspect: vp_aspect,
+                            rule_snap,
+                            var_values: VarLookup::Dense(&scratch.var_values),
+                            node_poses: PoseView::ReadyFlagged(&scratch.poses, &scratch.pose_ready),
+                            self_idx: Some(idx),
+                            parent_idx: cn.parent_idx,
+                            base_pose: None,
+                            anim_value: None,
+                            auto_progress: None,
+                            hit_space: None,
+                        };
+                        m.eval(&tctx, &env)?
+                    }
+                    None => 1.0,
+                };
+                let offset = match &note.offset {
+                    Some(CompiledNumber::Source(CompiledSource::Const(v))) => *v,
+                    Some(o) => {
+                        let env = ProjectEvalEnv {
+                            compiled: self,
+                            tctx,
+                            stage: Some(stage),
+                            viewport_aspect: vp_aspect,
+                            rule_snap,
+                            var_values: VarLookup::Dense(&scratch.var_values),
+                            node_poses: PoseView::ReadyFlagged(&scratch.poses, &scratch.pose_ready),
+                            self_idx: Some(idx),
+                            parent_idx: cn.parent_idx,
+                            base_pose: None,
+                            anim_value: None,
+                            auto_progress: None,
+                            hit_space: None,
+                        };
+                        o.eval(&tctx, &env)?
+                    }
+                    None => 0.0,
+                };
+                note_distance = base_dist * mult + offset;
+                tctx.distance = note_distance;
+            }
+
+            let env = ProjectEvalEnv {
+                compiled: self,
+                tctx,
+                stage: Some(stage),
+                viewport_aspect: vp_aspect,
+                rule_snap,
+                var_values: VarLookup::Dense(&scratch.var_values),
+                node_poses: PoseView::ReadyFlagged(&scratch.poses, &scratch.pose_ready),
+                self_idx: Some(idx),
+                parent_idx: cn.parent_idx,
+                base_pose: None,
+                anim_value: None,
+                auto_progress: None,
+                hit_space: None,
+            };
+
+            let transform = cn.transform.eval(&tctx, &env)?;
+            let (parent_world, parent_rot) = match cn.parent_idx {
+                Some(pi) if scratch.pose_ready[pi] => {
+                    let p = &scratch.poses[pi];
+                    (p.world, p.world_rotation)
+                }
+                _ => (Mat2D::IDENTITY, 0.0),
+            };
+
+            let (landing, world) = if cn.note.is_some() {
+                let landing = parent_world.mul(Mat2D::translation(
+                    transform.position[0],
+                    transform.position[1],
+                ));
+                let mut local = transform.local;
+                local.ty -= note_distance;
+                let world = parent_world.mul(local);
+                (landing, world)
+            } else {
+                let world = parent_world.mul(transform.local);
+                (world, world)
+            };
+            let world_pivot = world.transform_point(transform.anchor);
+            let world_rotation = parent_rot + transform.rotation;
+
+            scratch.poses[idx] = EvaluatedNodePose {
+                idx,
+                transform,
+                landing,
+                world,
+                world_pivot,
+                world_rotation,
+                look_offset: [0.0, 0.0],
+                look_rotation: 0.0,
+                look_scale: [1.0, 1.0],
+                z_index: 0.0,
+                visible: true,
+                opacity: 1.0,
+                tint: LinearColor::WHITE,
+                note_distance,
+                note_delta_beat,
+            };
+            scratch.pose_ready[idx] = true;
+        }
+
+        // Pass 3: evaluate any remaining vars that depended on node poses.
+        if any_deferred_var {
+            for i in 0..n_vars {
+                if scratch.var_values[i].is_some() {
+                    continue;
+                }
+                if rule_snap.rule_mode && self.var_tainted_flags[i] {
+                    continue;
+                }
+                let prop = &self.var_props_ordered[i];
+                let env = ProjectEvalEnv {
+                    compiled: self,
+                    tctx: base_tctx,
+                    stage: Some(stage),
+                    viewport_aspect: vp_aspect,
+                    rule_snap,
+                    var_values: VarLookup::Dense(&scratch.var_values),
+                    node_poses: PoseView::ReadyFlagged(&scratch.poses, &scratch.pose_ready),
+                    self_idx: None,
+                    parent_idx: None,
+                    base_pose: None,
+                    anim_value: None,
+                    auto_progress: None,
+                    hit_space: None,
+                };
+                let v = eval_typed_prop(prop, &base_tctx, &env, None)?;
+                scratch.var_values[i] = Some(v);
+            }
+        }
+
+        if rule_snap.rule_mode {
+            return Ok(());
+        }
+
+        // Pass 4: evaluate node visual props (`zIndex`, `visible`, `opacity`, `tint`).
+        for &idx in &self.topo_order {
+            if skip_deferrable_notes && self.node_can_defer_note_eval[idx] {
+                continue;
+            }
+            let cn = &self.nodes[idx];
+            if cn.opacity.is_none()
+                && cn.visible.is_none()
+                && cn.tint.is_none()
+                && cn.z_index.is_none()
+            {
+                continue;
+            }
+            let pose = &scratch.poses[idx];
+            let tctx = TrackSampleCtx {
+                beat,
+                second: time_sec,
+                delta_beat: pose.note_delta_beat,
+                distance: pose.note_distance,
+                index: 0.0,
+                progress: 0.0,
+            };
+            let env = ProjectEvalEnv {
+                compiled: self,
+                tctx,
+                stage: Some(stage),
+                viewport_aspect: vp_aspect,
+                rule_snap,
+                var_values: VarLookup::Dense(&scratch.var_values),
+                node_poses: PoseView::ReadyFlagged(&scratch.poses, &scratch.pose_ready),
+                self_idx: Some(idx),
+                parent_idx: cn.parent_idx,
+                base_pose: None,
+                anim_value: None,
+                auto_progress: None,
+                hit_space: None,
+            };
+            let z_index = match &cn.z_index {
+                Some(z) => z.eval(&tctx, &env)?,
+                None => 0.0,
+            };
+            let visible = match &cn.visible {
+                Some(v) => eval_bool_source(v, &tctx, &env)?,
+                None => true,
+            };
+            let opacity = match &cn.opacity {
+                Some(o) => o.eval(&tctx, &env)?.clamp(0.0, 1.0),
+                None => 1.0,
+            };
+            let tint = match &cn.tint {
+                Some(c) => c.eval(&tctx, &env)?.clamped(),
+                None => LinearColor::WHITE,
+            };
+            let pose_mut = &mut scratch.poses[idx];
+            pose_mut.z_index = z_index;
+            pose_mut.visible = visible;
+            pose_mut.opacity = opacity;
+            pose_mut.tint = tint;
+        }
+
+        // Pass 5: run `sample: "member"` animators in array order.
+        if self.has_member_animators {
+            scratch.base_snapshot.clear();
+            scratch.base_snapshot.extend_from_slice(&scratch.poses);
+            for anim in &self.animators {
+                if anim.sample != AnimatorSample::Member {
+                    continue;
+                }
+                for &(nidx, group_idx) in &anim.members {
+                    let cn = &self.nodes[nidx];
+                    let base_pose = &scratch.base_snapshot[nidx];
+                    let tctx = TrackSampleCtx {
+                        beat,
+                        second: time_sec,
+                        delta_beat: base_pose.note_delta_beat,
+                        distance: base_pose.note_distance,
+                        index: group_idx as f64,
+                        progress: 0.0,
+                    };
+                    let mut weight = 1.0_f64;
+                    for sel in &anim.selectors {
+                        let env = ProjectEvalEnv {
+                            compiled: self,
+                            tctx,
+                            stage: Some(stage),
+                            viewport_aspect: vp_aspect,
+                            rule_snap,
+                            var_values: VarLookup::Dense(&scratch.var_values),
+                            node_poses: PoseView::ReadyFlagged(
+                                &scratch.poses,
+                                &scratch.pose_ready,
+                            ),
+                            self_idx: Some(nidx),
+                            parent_idx: cn.parent_idx,
+                            base_pose: Some(base_pose),
+                            anim_value: None,
+                            auto_progress: None,
+                            hit_space: None,
+                        };
+                        let sw = sel.weight.eval(&tctx, &env)?.clamp(0.0, 1.0);
+                        weight = match sel.op {
+                            crate::ast::SelectorOp::Replace => sw,
+                            crate::ast::SelectorOp::Multiply => weight * sw,
+                            crate::ast::SelectorOp::Max => weight.max(sw),
+                            crate::ast::SelectorOp::Subtract => (weight - sw).max(0.0),
+                        }
+                        .clamp(0.0, 1.0);
+                    }
+
+                    for op in &anim.ops {
+                        let cur_val = read_animator_channel(&scratch.poses[nidx], &op.channel)?;
+                        let env = ProjectEvalEnv {
+                            compiled: self,
+                            tctx,
+                            stage: Some(stage),
+                            viewport_aspect: vp_aspect,
+                            rule_snap,
+                            var_values: VarLookup::Dense(&scratch.var_values),
+                            node_poses: PoseView::ReadyFlagged(
+                                &scratch.poses,
+                                &scratch.pose_ready,
+                            ),
+                            self_idx: Some(nidx),
+                            parent_idx: cn.parent_idx,
+                            base_pose: Some(base_pose),
+                            anim_value: Some(cur_val.clone()),
+                            auto_progress: None,
+                            hit_space: None,
+                        };
+                        let operand = eval_typed_prop(&op.value, &tctx, &env, None)?;
+                        let next_val = apply_animator_op(op.op, cur_val, operand, weight)?;
+                        write_animator_channel(&mut scratch.poses[nidx], &op.channel, next_val)?;
+                    }
+
+                    let (parent_world, parent_rot) = match cn.parent_idx {
+                        Some(pi) if scratch.pose_ready[pi] => {
+                            let p = &scratch.poses[pi];
+                            (p.world, p.world_rotation)
+                        }
+                        _ => (Mat2D::IDENTITY, 0.0),
+                    };
+                    recompute_node_world(cn, &mut scratch.poses[nidx], parent_world, parent_rot)?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Lazily evaluates a deferred pure leaf note node (`self.node_can_defer_note_eval[idx]`).
+    /// Checks `visible` BEFORE evaluating transform & matrix multiplication, and when
+    /// `cull_stage_bounds` (`Some(([half_x, half_y], margin_per_scale, min_scale))`) is provided,
+    /// tests the exact stage-space point `parent_world * [pos.x, pos.y - note_distance]` using
+    /// only `position` and `scale` before evaluating remaining transform/visual channels.
+    pub fn eval_deferred_note_if_visible(
+        &self,
+        idx: usize,
+        rule_snap: &RuleEvalSnapshot,
+        scratch: &SceneEvalScratch,
+        cull_stage_bounds: Option<([f64; 2], f64, f64)>,
+    ) -> Result<Option<EvaluatedNodePose>, String> {
+        let cn = &self.nodes[idx];
+        let note = cn.note.as_ref().ok_or("node is not a note")?;
+        let beat = scratch.beat;
+        let time_sec = scratch.time_sec;
+        let stage = scratch.stage;
+        let vp_aspect = scratch.vp_aspect;
+
+        let note_delta_beat = note.at_beat_f64 - beat;
+        let now_pos = note
+            .scroll_idx
+            .map(|si| scratch.scroll_pos_now[si])
+            .unwrap_or(scratch.default_scroll_now);
+        let base_dist = note.at_scroll_pos - now_pos;
+
+        let mut tctx = TrackSampleCtx {
+            beat,
+            second: time_sec,
+            delta_beat: note_delta_beat,
+            distance: 0.0,
+            index: 0.0,
+            progress: 0.0,
+        };
+        let mult = match &note.multiplier {
+            Some(CompiledNumber::Source(CompiledSource::Const(v))) => *v,
+            Some(m) => {
+                let env = ProjectEvalEnv {
+                    compiled: self,
+                    tctx,
+                    stage: Some(stage),
+                    viewport_aspect: vp_aspect,
+                    rule_snap,
+                    var_values: VarLookup::Dense(&scratch.var_values),
+                    node_poses: PoseView::ReadyFlagged(&scratch.poses, &scratch.pose_ready),
+                    self_idx: Some(idx),
+                    parent_idx: cn.parent_idx,
+                    base_pose: None,
+                    anim_value: None,
+                    auto_progress: None,
+                    hit_space: None,
+                };
+                m.eval(&tctx, &env)?
+            }
+            None => 1.0,
+        };
+        let offset = match &note.offset {
+            Some(CompiledNumber::Source(CompiledSource::Const(v))) => *v,
+            Some(o) => {
+                let env = ProjectEvalEnv {
+                    compiled: self,
+                    tctx,
+                    stage: Some(stage),
+                    viewport_aspect: vp_aspect,
+                    rule_snap,
+                    var_values: VarLookup::Dense(&scratch.var_values),
+                    node_poses: PoseView::ReadyFlagged(&scratch.poses, &scratch.pose_ready),
+                    self_idx: Some(idx),
+                    parent_idx: cn.parent_idx,
+                    base_pose: None,
+                    anim_value: None,
+                    auto_progress: None,
+                    hit_space: None,
+                };
+                o.eval(&tctx, &env)?
+            }
+            None => 0.0,
+        };
+        let note_distance = base_dist * mult + offset;
+        tctx.distance = note_distance;
+
+        let env = ProjectEvalEnv {
+            compiled: self,
+            tctx,
+            stage: Some(stage),
+            viewport_aspect: vp_aspect,
+            rule_snap,
+            var_values: VarLookup::Dense(&scratch.var_values),
+            node_poses: PoseView::ReadyFlagged(&scratch.poses, &scratch.pose_ready),
+            self_idx: Some(idx),
+            parent_idx: cn.parent_idx,
+            base_pose: None,
+            anim_value: None,
+            auto_progress: None,
+            hit_space: None,
+        };
+
+        // Evaluate `visible` FIRST (statically guaranteed not to reference `self.*`).
+        if let Some(v) = &cn.visible
+            && !eval_bool_source(v, &tctx, &env)?
+        {
+            return Ok(None);
+        }
+
+        let (parent_world, parent_rot) = match cn.parent_idx {
+            Some(pi) if scratch.pose_ready[pi] => {
+                let p = &scratch.poses[pi];
+                (p.world, p.world_rotation)
+            }
+            _ => (Mat2D::IDENTITY, 0.0),
+        };
+
+        let (position, scale) = cn.transform.eval_pos_scale(&tctx, &env)?;
+        if let Some(([hx, hy], margin_per_scale, min_scale)) = cull_stage_bounds {
+            let note_stage =
+                parent_world.transform_point([position[0], position[1] - note_distance]);
+            let scale_mag = scale[0].abs().max(scale[1].abs()).max(min_scale);
+            let margin = margin_per_scale * scale_mag;
+            if !note_stage[0].is_finite()
+                || !note_stage[1].is_finite()
+                || note_stage[0].abs() > hx + margin
+                || note_stage[1].abs() > hy + margin
+            {
+                return Ok(None);
+            }
+        }
+
+        let transform = cn
+            .transform
+            .eval_rest_with_pos_scale(position, scale, &tctx, &env)?;
+        let landing = parent_world.mul(Mat2D::translation(
+            transform.position[0],
+            transform.position[1],
+        ));
+        let mut local = transform.local;
+        local.ty -= note_distance;
+        let world = parent_world.mul(local);
+        let world_pivot = world.transform_point(transform.anchor);
+        let world_rotation = parent_rot + transform.rotation;
+
+        let z_index = match &cn.z_index {
+            Some(z) => z.eval(&tctx, &env)?,
+            None => 0.0,
+        };
+        let opacity = match &cn.opacity {
+            Some(o) => o.eval(&tctx, &env)?.clamp(0.0, 1.0),
+            None => 1.0,
+        };
+        let tint = match &cn.tint {
+            Some(c) => c.eval(&tctx, &env)?.clamped(),
+            None => LinearColor::WHITE,
+        };
+
+        Ok(Some(EvaluatedNodePose {
+            idx,
+            transform,
+            landing,
+            world,
+            world_pivot,
+            world_rotation,
+            look_offset: [0.0, 0.0],
+            look_rotation: 0.0,
+            look_scale: [1.0, 1.0],
+            z_index,
+            visible: true,
+            opacity,
+            tint,
+            note_distance,
+            note_delta_beat,
+        }))
+    }
+
+    /// Evaluates a single target node (and its ancestor chain + transitive variable dependencies)
+    /// at `time_ns` into `scratch`, falling back to full scene evaluation if the chain has
+    /// cross-node references or member animators.
+    pub fn eval_single_node_pose_at(
+        &self,
+        target_idx: usize,
+        time_ns: i64,
+        output_px: [f64; 2],
+        rule_snap: &RuleEvalSnapshot,
+        scratch: &mut SceneEvalScratch,
+    ) -> Result<(), String> {
+        if self.has_member_animators || self.any_var_needs_nodes || self.stage_aspect.uses_expr() {
+            return self.eval_scene_with_scratch(time_ns, output_px, rule_snap, false, scratch);
+        }
+
+        let mut chain = [0usize; 32];
+        let mut chain_len = 0usize;
+        let mut cur = Some(target_idx);
+        while let Some(idx) = cur {
+            if self.node_reads_other_nodes[idx] || chain_len >= chain.len() {
+                return self.eval_scene_with_scratch(time_ns, output_px, rule_snap, false, scratch);
+            }
+            chain[chain_len] = idx;
+            chain_len += 1;
+            cur = self.nodes[idx].parent_idx;
+        }
+        chain[..chain_len].reverse();
+
+        let stage = self.eval_stage_layout(time_ns, output_px, rule_snap)?;
+        let time_sec = time_ns as f64 / 1_000_000_000.0;
+        let beat = self.timeline.beat_at_ns(time_ns);
+        let base_tctx = TrackSampleCtx {
+            beat,
+            second: time_sec,
+            ..TrackSampleCtx::default()
+        };
+        let vp_aspect = stage.output_px[0] / stage.output_px[1];
+
+        scratch.stage = stage;
+        scratch.beat = beat;
+        scratch.time_sec = time_sec;
+        scratch.vp_aspect = vp_aspect;
+
+        let n_vars = self.var_props_ordered.len();
+        if scratch.var_values.len() != n_vars {
+            scratch.var_values.resize(n_vars, None);
+        }
+        if scratch.var_gen.len() != n_vars {
+            scratch.var_gen.resize(n_vars, 0);
+        }
+        scratch.single_gen = scratch.single_gen.wrapping_add(1);
+        if scratch.single_gen == 0 {
+            scratch.var_gen.fill(0);
+            scratch.single_gen = 1;
+        }
+        let generation = scratch.single_gen;
+
+        let n_nodes = self.nodes.len();
+        if scratch.poses.len() != n_nodes {
+            scratch.poses.resize_with(n_nodes, default_evaluated_pose);
+        }
+        if scratch.pose_ready.len() != n_nodes {
+            scratch.pose_ready.resize(n_nodes, false);
+        }
+
+        // Recursively evaluate only transitive var deps of nodes in `chain`.
+        for &nidx in &chain[..chain_len] {
+            for &vid in &self.node_transform_var_deps[nidx] {
+                self.eval_var_lazy(
+                    vid,
+                    generation,
+                    &base_tctx,
+                    stage,
+                    vp_aspect,
+                    rule_snap,
+                    scratch,
+                )?;
+            }
+        }
+
+        let mut parent_world = Mat2D::IDENTITY;
+        let mut parent_rot = 0.0_f64;
+        for &idx in &chain[..chain_len] {
+            let cn = &self.nodes[idx];
+            let mut tctx = base_tctx;
+            let mut note_distance = 0.0;
+            let mut note_delta_beat = 0.0;
+            if let Some(note) = &cn.note {
+                note_delta_beat = note.at_beat_f64 - beat;
+                tctx.delta_beat = note_delta_beat;
+                let now_pos = self
+                    .scroll_by_idx(note.scroll_idx)
+                    .position_at(time_sec, &self.timeline);
                 let base_dist = note.at_scroll_pos - now_pos;
                 let env = ProjectEvalEnv {
                     compiled: self,
@@ -2130,8 +3378,12 @@ impl CompiledProject {
                     stage: Some(stage),
                     viewport_aspect: vp_aspect,
                     rule_snap,
-                    var_values: &var_values,
-                    node_poses: PoseView::Partial(&node_poses),
+                    var_values: VarLookup::DenseGen(
+                        &scratch.var_values,
+                        &scratch.var_gen,
+                        generation,
+                    ),
+                    node_poses: PoseView::Ready(&scratch.poses),
                     self_idx: Some(idx),
                     parent_idx: cn.parent_idx,
                     base_pose: None,
@@ -2157,8 +3409,12 @@ impl CompiledProject {
                 stage: Some(stage),
                 viewport_aspect: vp_aspect,
                 rule_snap,
-                var_values: &var_values,
-                node_poses: PoseView::Partial(&node_poses),
+                var_values: VarLookup::DenseGen(
+                    &scratch.var_values,
+                    &scratch.var_gen,
+                    generation,
+                ),
+                node_poses: PoseView::Ready(&scratch.poses),
                 self_idx: Some(idx),
                 parent_idx: cn.parent_idx,
                 base_pose: None,
@@ -2166,24 +3422,12 @@ impl CompiledProject {
                 auto_progress: None,
                 hit_space: None,
             };
-
             let transform = cn.transform.eval(&tctx, &env)?;
-            let parent_world = cn
-                .parent_idx
-                .and_then(|pi| node_poses[pi].as_ref().map(|p| p.world))
-                .unwrap_or(Mat2D::IDENTITY);
-            let parent_rot = cn
-                .parent_idx
-                .and_then(|pi| node_poses[pi].as_ref().map(|p| p.world_rotation))
-                .unwrap_or(0.0);
-
             let (landing, world) = if cn.note.is_some() {
                 let landing = parent_world.mul(Mat2D::translation(
                     transform.position[0],
                     transform.position[1],
                 ));
-                // Scroll translates along the parent's Y axis before the note-local
-                // rotation, skew, scale and anchor. Reuse the already composed matrix.
                 let mut local = transform.local;
                 local.ty -= note_distance;
                 let world = parent_world.mul(local);
@@ -2194,8 +3438,7 @@ impl CompiledProject {
             };
             let world_pivot = world.transform_point(transform.anchor);
             let world_rotation = parent_rot + transform.rotation;
-
-            node_poses[idx] = Some(EvaluatedNodePose {
+            scratch.poses[idx] = EvaluatedNodePose {
                 idx,
                 transform,
                 landing,
@@ -2211,207 +3454,63 @@ impl CompiledProject {
                 tint: LinearColor::WHITE,
                 note_distance,
                 note_delta_beat,
-            });
+            };
+            scratch.pose_ready[idx] = true;
+            parent_world = world;
+            parent_rot = world_rotation;
         }
+        Ok(())
+    }
 
-        // Pass 3: evaluate any remaining vars that depended on node poses (e.g. `vars.frame` placed on `pivot`).
-        for vid in &self.var_order {
-            if var_values.contains_key(vid) {
-                continue;
-            }
-            if rule_snap.rule_mode && self.var_tainted_by_signal.contains(vid) {
-                continue;
-            }
-            let prop = &self.vars[vid];
-            let env = ProjectEvalEnv {
-                compiled: self,
-                tctx: base_tctx,
-                stage: Some(stage),
-                viewport_aspect: vp_aspect,
-                rule_snap,
-                var_values: &var_values,
-                node_poses: PoseView::Partial(&node_poses),
-                self_idx: None,
-                parent_idx: None,
-                base_pose: None,
-                anim_value: None,
-                auto_progress: None,
-                hit_space: None,
-            };
-            let v = eval_typed_prop(prop, &base_tctx, &env, None)?;
-            var_values.insert(vid.clone(), v);
+    #[allow(clippy::too_many_arguments)]
+    fn eval_var_lazy(
+        &self,
+        vid: usize,
+        generation: u64,
+        tctx: &TrackSampleCtx,
+        stage: StageLayout,
+        vp_aspect: f64,
+        rule_snap: &RuleEvalSnapshot,
+        scratch: &mut SceneEvalScratch,
+    ) -> Result<(), String> {
+        if scratch.var_gen[vid] == generation {
+            return Ok(());
         }
-
-        // In headless rule evaluation mode (`rule_mode == true`), visual-only props
-        // (`zIndex`, `visible`, `opacity`, `tint`) and visual `member` animators do not affect
-        // hit-testing or rules (and may legitimately read `mode.comboTint` or `signal.*`).
-        if rule_snap.rule_mode {
-            let final_poses: Vec<EvaluatedNodePose> =
-                node_poses.into_iter().map(|o| o.unwrap()).collect();
-            return Ok((stage, var_values, final_poses));
+        for &dep in &self.var_direct_deps[vid] {
+            self.eval_var_lazy(dep, generation, tctx, stage, vp_aspect, rule_snap, scratch)?;
         }
-
-        // Pass 4: evaluate node visual props (`zIndex`, `visible`, `opacity`, `tint`) now that
-        // all transforms and all vars (including node-placed regions) are resolved.
-        for &idx in &self.topo_order {
-            let cn = &self.nodes[idx];
-            if cn.opacity.is_none()
-                && cn.visible.is_none()
-                && cn.tint.is_none()
-                && cn.z_index.is_none()
-            {
-                continue;
-            }
-            let pose = node_poses[idx].as_ref().unwrap();
-            let tctx = TrackSampleCtx {
-                beat,
-                second: time_sec,
-                delta_beat: pose.note_delta_beat,
-                distance: pose.note_distance,
-                index: 0.0,
-                progress: 0.0,
-            };
-            let env = ProjectEvalEnv {
-                compiled: self,
-                tctx,
-                stage: Some(stage),
-                viewport_aspect: vp_aspect,
-                rule_snap,
-                var_values: &var_values,
-                node_poses: PoseView::Partial(&node_poses),
-                self_idx: Some(idx),
-                parent_idx: cn.parent_idx,
-                base_pose: None,
-                anim_value: None,
-                auto_progress: None,
-                hit_space: None,
-            };
-            let z_index = match &cn.z_index {
-                Some(z) => z.eval(&tctx, &env)?,
-                None => 0.0,
-            };
-            let visible = match &cn.visible {
-                Some(v) => eval_bool_source(v, &tctx, &env)?,
-                None => true,
-            };
-            let opacity = match &cn.opacity {
-                Some(o) => o.eval(&tctx, &env)?.clamp(0.0, 1.0),
-                None => 1.0,
-            };
-            let tint = match &cn.tint {
-                Some(c) => c.eval(&tctx, &env)?.clamped(),
-                None => LinearColor::WHITE,
-            };
-            let pose_mut = node_poses[idx].as_mut().unwrap();
-            pose_mut.z_index = z_index;
-            pose_mut.visible = visible;
-            pose_mut.opacity = opacity;
-            pose_mut.tint = tint;
+        if rule_snap.rule_mode && self.var_tainted_flags[vid] {
+            scratch.var_values[vid] = None;
+            scratch.var_gen[vid] = generation;
+            return Ok(());
         }
-
-        // Pass 5: run `sample: "member"` animators in array order.
-        let base_snapshot = if self
-            .animators
-            .iter()
-            .any(|a| a.sample == AnimatorSample::Member)
-        {
-            node_poses.clone()
-        } else {
-            Vec::new()
+        let prop = &self.var_props_ordered[vid];
+        let env = ProjectEvalEnv {
+            compiled: self,
+            tctx: *tctx,
+            stage: Some(stage),
+            viewport_aspect: vp_aspect,
+            rule_snap,
+            var_values: VarLookup::DenseGen(
+                &scratch.var_values,
+                &scratch.var_gen,
+                generation,
+            ),
+            node_poses: PoseView::Ready(&scratch.poses),
+            self_idx: None,
+            parent_idx: None,
+            base_pose: None,
+            anim_value: None,
+            auto_progress: None,
+            hit_space: None,
         };
-        for anim in &self.animators {
-            if anim.sample != AnimatorSample::Member {
-                continue;
-            }
-            for &(nidx, group_idx) in &anim.members {
-                let cn = &self.nodes[nidx];
-                let base_pose = base_snapshot[nidx].as_ref().unwrap();
-                let tctx = TrackSampleCtx {
-                    beat,
-                    second: time_sec,
-                    delta_beat: base_pose.note_delta_beat,
-                    distance: base_pose.note_distance,
-                    index: group_idx as f64,
-                    progress: 0.0,
-                };
-                // Compute selector weight.
-                let mut weight = 1.0_f64;
-                for sel in &anim.selectors {
-                    let env = ProjectEvalEnv {
-                        compiled: self,
-                        tctx,
-                        stage: Some(stage),
-                        viewport_aspect: vp_aspect,
-                        rule_snap,
-                        var_values: &var_values,
-                        node_poses: PoseView::Partial(&node_poses),
-                        self_idx: Some(nidx),
-                        parent_idx: cn.parent_idx,
-                        base_pose: Some(base_pose),
-                        anim_value: None,
-                        auto_progress: None,
-                        hit_space: None,
-                    };
-                    let sw = sel.weight.eval(&tctx, &env)?.clamp(0.0, 1.0);
-                    weight = match sel.op {
-                        crate::ast::SelectorOp::Replace => sw,
-                        crate::ast::SelectorOp::Multiply => weight * sw,
-                        crate::ast::SelectorOp::Max => weight.max(sw),
-                        crate::ast::SelectorOp::Subtract => (weight - sw).max(0.0),
-                    }
-                    .clamp(0.0, 1.0);
-                }
-
-                for op in &anim.ops {
-                    let cur_val =
-                        read_animator_channel(node_poses[nidx].as_ref().unwrap(), &op.channel)?;
-                    let env = ProjectEvalEnv {
-                        compiled: self,
-                        tctx,
-                        stage: Some(stage),
-                        viewport_aspect: vp_aspect,
-                        rule_snap,
-                        var_values: &var_values,
-                        node_poses: PoseView::Partial(&node_poses),
-                        self_idx: Some(nidx),
-                        parent_idx: cn.parent_idx,
-                        base_pose: Some(base_pose),
-                        anim_value: Some(cur_val.clone()),
-                        auto_progress: None,
-                        hit_space: None,
-                    };
-                    let operand = eval_typed_prop(&op.value, &tctx, &env, None)?;
-                    let next_val = apply_animator_op(op.op, cur_val, operand, weight)?;
-                    write_animator_channel(
-                        node_poses[nidx].as_mut().unwrap(),
-                        &op.channel,
-                        next_val,
-                    )?;
-                }
-
-                // Recompute world matrix for modified note/node.
-                let parent_world = cn
-                    .parent_idx
-                    .and_then(|pi| node_poses[pi].as_ref().map(|p| p.world))
-                    .unwrap_or(Mat2D::IDENTITY);
-                let parent_rot = cn
-                    .parent_idx
-                    .and_then(|pi| node_poses[pi].as_ref().map(|p| p.world_rotation))
-                    .unwrap_or(0.0);
-                recompute_node_world(
-                    cn,
-                    node_poses[nidx].as_mut().unwrap(),
-                    parent_world,
-                    parent_rot,
-                )?;
-            }
-        }
-
-        let final_poses = node_poses.into_iter().map(|o| o.unwrap()).collect();
-        Ok((stage, var_values, final_poses))
+        scratch.var_values[vid] = eval_typed_prop(prop, tctx, &env, None).ok();
+        scratch.var_gen[vid] = generation;
+        Ok(())
     }
 
     /// Evaluates `pathPoint` animators for a single Note/Hold sample point.
+    #[allow(clippy::too_many_arguments)]
     pub fn eval_path_point_look(
         &self,
         node_idx: usize,
@@ -2424,17 +3523,39 @@ impl CompiledProject {
         node_poses: &[EvaluatedNodePose],
         rule_snap: &RuleEvalSnapshot,
     ) -> Result<([f64; 2], f64, [f64; 2], f64, LinearColor), String> {
+        self.eval_path_point_look_with_vars(
+            node_idx,
+            delta_beat,
+            distance,
+            progress,
+            time_ns,
+            stage,
+            VarLookup::Map(var_values),
+            node_poses,
+            rule_snap,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_path_point_look_with_vars(
+        &self,
+        node_idx: usize,
+        delta_beat: f64,
+        distance: f64,
+        progress: f64,
+        time_ns: i64,
+        stage: StageLayout,
+        var_values: VarLookup<'_>,
+        node_poses: &[EvaluatedNodePose],
+        rule_snap: &RuleEvalSnapshot,
+    ) -> Result<([f64; 2], f64, [f64; 2], f64, LinearColor), String> {
         let base_pose = &node_poses[node_idx];
         let mut look_offset = base_pose.look_offset;
         let mut look_rotation = base_pose.look_rotation;
         let mut look_scale = base_pose.look_scale;
         let mut opacity = base_pose.opacity;
         let mut tint = base_pose.tint;
-        if !self
-            .animators
-            .iter()
-            .any(|a| a.sample == AnimatorSample::PathPoint)
-        {
+        if !self.has_path_point_animators {
             return Ok((look_offset, look_rotation, look_scale, opacity, tint));
         }
 
@@ -2537,6 +3658,30 @@ impl CompiledProject {
         node_poses: &[EvaluatedNodePose],
         rule_snap: &RuleEvalSnapshot,
     ) -> Result<([f64; 2], f64, [f64; 2], f64, LinearColor), String> {
+        self.eval_cluster_look_with_vars(
+            node_idx,
+            cluster_index,
+            progress,
+            time_ns,
+            stage,
+            VarLookup::Map(var_values),
+            node_poses,
+            rule_snap,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_cluster_look_with_vars(
+        &self,
+        node_idx: usize,
+        cluster_index: usize,
+        progress: f64,
+        time_ns: i64,
+        stage: StageLayout,
+        var_values: VarLookup<'_>,
+        node_poses: &[EvaluatedNodePose],
+        rule_snap: &RuleEvalSnapshot,
+    ) -> Result<([f64; 2], f64, [f64; 2], f64, LinearColor), String> {
         let base_pose = &node_poses[node_idx];
         let mut look_offset = [0.0_f64, 0.0_f64];
         let mut look_rotation = 0.0_f64;
@@ -2636,65 +3781,60 @@ impl CompiledProject {
         tctx: &TrackSampleCtx,
         env: &dyn ExprEnv,
     ) -> Result<Arc<EvalShape>, String> {
-        let Some(spec) = self.project.shapes.get(shape_id) else {
+        let Some(cs) = self.compiled_shapes.get(shape_id) else {
             return Err(format!("unknown shape `{shape_id}`"));
         };
-        let ct = CompiledTransform::compile(&spec.transform, "/shape").map_err(|d| d.message)?;
-        let tf = ct.eval(tctx, env)?;
-        let kind = match &spec.kind {
-            ShapeKindSpec::Empty => EvalShapeKind::Empty,
-            ShapeKindSpec::Plane => EvalShapeKind::Plane,
-            ShapeKindSpec::Strip {
+        if let Some(cached) = &cs.const_eval {
+            return Ok(Arc::clone(cached));
+        }
+        let tf = cs.transform.eval(tctx, env)?;
+        let kind = match &cs.kind {
+            CompiledShapeKind::Empty => EvalShapeKind::Empty,
+            CompiledShapeKind::Plane => EvalShapeKind::Plane,
+            CompiledShapeKind::Strip {
                 axis,
                 half_width,
                 edge,
-            } => {
-                let hw = CompiledNumber::compile(half_width)?.eval(tctx, env)?;
-                EvalShapeKind::Strip {
-                    axis: *axis,
-                    half_width: hw,
-                    edge: *edge,
-                }
-            }
-            ShapeKindSpec::HalfPlane {
+            } => EvalShapeKind::Strip {
+                axis: *axis,
+                half_width: half_width.eval(tctx, env)?,
+                edge: *edge,
+            },
+            CompiledShapeKind::HalfPlane {
                 normal,
                 offset,
                 edge,
             } => {
-                let n = CompiledVec2::compile(normal)?.eval(tctx, env)?;
+                let n = normal.eval(tctx, env)?;
                 let len = n[0].hypot(n[1]);
                 if len <= 1e-12 {
                     return Err(format!("halfPlane `{shape_id}` has zero normal"));
                 }
-                let off = CompiledNumber::compile(offset)?.eval(tctx, env)?;
                 EvalShapeKind::HalfPlane {
                     unit_normal: [n[0] / len, n[1] / len],
-                    offset: off,
+                    offset: offset.eval(tctx, env)?,
                     edge: *edge,
                 }
             }
-            ShapeKindSpec::Rect { size, edge } => {
-                let sz = CompiledVec2::compile(size)?.eval(tctx, env)?;
+            CompiledShapeKind::Rect { size, edge } => {
+                let sz = size.eval(tctx, env)?;
                 EvalShapeKind::Rect {
                     half_size: [0.5 * sz[0], 0.5 * sz[1]],
                     edge: *edge,
                 }
             }
-            ShapeKindSpec::Circle { radius, edge } => {
-                let r = CompiledNumber::compile(radius)?.eval(tctx, env)?;
-                EvalShapeKind::Circle {
-                    radius: r,
-                    edge: *edge,
-                }
-            }
-            ShapeKindSpec::Polygon {
+            CompiledShapeKind::Circle { radius, edge } => EvalShapeKind::Circle {
+                radius: radius.eval(tctx, env)?,
+                edge: *edge,
+            },
+            CompiledShapeKind::Polygon {
                 points,
                 fill_rule,
                 edge,
             } => {
                 let mut pts = Vec::with_capacity(points.len());
                 for p in points {
-                    pts.push(CompiledVec2::compile(p)?.eval(tctx, env)?);
+                    pts.push(p.eval(tctx, env)?);
                 }
                 EvalShapeKind::Polygon {
                     points: pts,
@@ -2702,22 +3842,19 @@ impl CompiledProject {
                     edge: *edge,
                 }
             }
-            ShapeKindSpec::Path {
+            CompiledShapeKind::Path {
                 start,
                 segments,
                 closed,
                 fill_rule,
                 edge,
             } => {
-                let st = CompiledVec2::compile(start)?.eval(tctx, env)?;
+                let st = start.eval(tctx, env)?;
                 let mut raw = Vec::with_capacity(segments.len());
-                for seg in segments {
-                    let to = CompiledVec2::compile(&seg.to)?.eval(tctx, env)?;
-                    let ctrl = match &seg.controls {
-                        Some([c1, c2]) => Some([
-                            CompiledVec2::compile(c1)?.eval(tctx, env)?,
-                            CompiledVec2::compile(c2)?.eval(tctx, env)?,
-                        ]),
+                for (ctrl_opt, to_c) in segments {
+                    let to = to_c.eval(tctx, env)?;
+                    let ctrl = match ctrl_opt {
+                        Some([c1, c2]) => Some([c1.eval(tctx, env)?, c2.eval(tctx, env)?]),
                         None => None,
                     };
                     raw.push((ctrl, to));
@@ -2726,40 +3863,39 @@ impl CompiledProject {
                     st, &raw, *closed, *fill_rule, *edge,
                 )))
             }
-            ShapeKindSpec::StrokePath { path, radius, edge } => {
+            CompiledShapeKind::StrokePath { path, radius, edge } => {
                 let ep = self.eval_path_by_id(path, tctx, env)?;
-                let r = CompiledNumber::compile(radius)?.eval(tctx, env)?;
                 EvalShapeKind::StrokePath {
                     path: ep,
-                    radius: r,
+                    radius: radius.eval(tctx, env)?,
                     edge: *edge,
                 }
             }
-            ShapeKindSpec::Use { source } => {
+            CompiledShapeKind::Use { source } => {
                 EvalShapeKind::Use(self.eval_shape_by_id(source, tctx, env)?)
             }
-            ShapeKindSpec::Union { inputs } => {
+            CompiledShapeKind::Union { inputs } => {
                 let mut v = Vec::with_capacity(inputs.len());
                 for id in inputs {
                     v.push(self.eval_shape_by_id(id, tctx, env)?);
                 }
                 EvalShapeKind::Union(v)
             }
-            ShapeKindSpec::Intersect { inputs } => {
+            CompiledShapeKind::Intersect { inputs } => {
                 let mut v = Vec::with_capacity(inputs.len());
                 for id in inputs {
                     v.push(self.eval_shape_by_id(id, tctx, env)?);
                 }
                 EvalShapeKind::Intersect(v)
             }
-            ShapeKindSpec::Subtract { inputs } => {
+            CompiledShapeKind::Subtract { inputs } => {
                 let mut v = Vec::with_capacity(inputs.len());
                 for id in inputs {
                     v.push(self.eval_shape_by_id(id, tctx, env)?);
                 }
                 EvalShapeKind::Subtract(v)
             }
-            ShapeKindSpec::Xor { inputs } => {
+            CompiledShapeKind::Xor { inputs } => {
                 let mut v = Vec::with_capacity(inputs.len());
                 for id in inputs {
                     v.push(self.eval_shape_by_id(id, tctx, env)?);
@@ -2777,28 +3913,24 @@ impl CompiledProject {
         tctx: &TrackSampleCtx,
         env: &dyn ExprEnv,
     ) -> Result<Arc<EvalPath>, String> {
-        let Some(spec) = self.project.shapes.get(shape_id) else {
+        let Some(cs) = self.compiled_shapes.get(shape_id) else {
             return Err(format!("unknown shape `{shape_id}`"));
         };
-        let ct = CompiledTransform::compile(&spec.transform, "/shape").map_err(|d| d.message)?;
-        let tf = ct.eval(tctx, env)?;
-        match &spec.kind {
-            ShapeKindSpec::Path {
+        let tf = cs.transform.eval(tctx, env)?;
+        match &cs.kind {
+            CompiledShapeKind::Path {
                 start,
                 segments,
                 closed,
                 fill_rule,
                 edge,
             } => {
-                let st = CompiledVec2::compile(start)?.eval(tctx, env)?;
+                let st = start.eval(tctx, env)?;
                 let mut raw = Vec::with_capacity(segments.len());
-                for seg in segments {
-                    let to = CompiledVec2::compile(&seg.to)?.eval(tctx, env)?;
-                    let ctrl = match &seg.controls {
-                        Some([c1, c2]) => Some([
-                            CompiledVec2::compile(c1)?.eval(tctx, env)?,
-                            CompiledVec2::compile(c2)?.eval(tctx, env)?,
-                        ]),
+                for (ctrl_opt, to_c) in segments {
+                    let to = to_c.eval(tctx, env)?;
+                    let ctrl = match ctrl_opt {
+                        Some([c1, c2]) => Some([c1.eval(tctx, env)?, c2.eval(tctx, env)?]),
                         None => None,
                     };
                     raw.push((ctrl, to));
@@ -2810,7 +3942,7 @@ impl CompiledProject {
                     p.transformed(tf.local)
                 }))
             }
-            ShapeKindSpec::Use { source } => {
+            CompiledShapeKind::Use { source } => {
                 let inner = self.eval_path_by_id(source, tctx, env)?;
                 Ok(if tf.local == Mat2D::IDENTITY {
                     inner
@@ -2823,6 +3955,7 @@ impl CompiledProject {
     }
 
     /// Evaluates a `CompiledSource<RegionLiteral>` with explicit default space matrix.
+    #[allow(clippy::too_many_arguments)]
     pub fn eval_region_source(
         &self,
         src: &CompiledSource<RegionLiteral>,
@@ -2830,6 +3963,32 @@ impl CompiledProject {
         tctx: &TrackSampleCtx,
         stage: StageLayout,
         var_values: &BTreeMap<String, ExprValue>,
+        node_poses: &[EvaluatedNodePose],
+        rule_snap: &RuleEvalSnapshot,
+        self_idx: Option<usize>,
+        hit_space: Option<Mat2D>,
+    ) -> Result<Arc<EvalRegion>, String> {
+        self.eval_region_source_with_vars(
+            src,
+            default_space,
+            tctx,
+            stage,
+            VarLookup::Map(var_values),
+            node_poses,
+            rule_snap,
+            self_idx,
+            hit_space,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_region_source_with_vars(
+        &self,
+        src: &CompiledSource<RegionLiteral>,
+        default_space: Mat2D,
+        tctx: &TrackSampleCtx,
+        stage: StageLayout,
+        var_values: VarLookup<'_>,
         node_poses: &[EvaluatedNodePose],
         rule_snap: &RuleEvalSnapshot,
         self_idx: Option<usize>,
@@ -2854,6 +4013,7 @@ impl CompiledProject {
     }
 
     /// Creates an `ExprEnv` for evaluating arbitrary expressions (hooks, score, effects, text, etc.).
+    #[allow(clippy::too_many_arguments)]
     pub fn eval_expr_in_context(
         &self,
         expr: &ExprAst,
@@ -2861,6 +4021,32 @@ impl CompiledProject {
         stage: Option<StageLayout>,
         viewport_aspect: f64,
         var_values: &BTreeMap<String, ExprValue>,
+        node_poses: &[EvaluatedNodePose],
+        rule_snap: &RuleEvalSnapshot,
+        self_idx: Option<usize>,
+        auto_progress: Option<f64>,
+    ) -> Result<ExprValue, String> {
+        self.eval_expr_in_context_with_vars(
+            expr,
+            tctx,
+            stage,
+            viewport_aspect,
+            VarLookup::Map(var_values),
+            node_poses,
+            rule_snap,
+            self_idx,
+            auto_progress,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_expr_in_context_with_vars(
+        &self,
+        expr: &ExprAst,
+        tctx: TrackSampleCtx,
+        stage: Option<StageLayout>,
+        viewport_aspect: f64,
+        var_values: VarLookup<'_>,
         node_poses: &[EvaluatedNodePose],
         rule_snap: &RuleEvalSnapshot,
         self_idx: Option<usize>,
@@ -2891,6 +4077,496 @@ impl CompiledProject {
 pub enum PoseView<'a> {
     Partial(&'a [Option<EvaluatedNodePose>]),
     Ready(&'a [EvaluatedNodePose]),
+    ReadyFlagged(&'a [EvaluatedNodePose], &'a [bool]),
+}
+
+fn default_evaluated_pose() -> EvaluatedNodePose {
+    EvaluatedNodePose {
+        idx: 0,
+        transform: EvaluatedTransform::default(),
+        landing: Mat2D::IDENTITY,
+        world: Mat2D::IDENTITY,
+        world_pivot: [0.0, 0.0],
+        world_rotation: 0.0,
+        look_offset: [0.0, 0.0],
+        look_rotation: 0.0,
+        look_scale: [1.0, 1.0],
+        z_index: 0.0,
+        visible: true,
+        opacity: 1.0,
+        tint: LinearColor::WHITE,
+        note_distance: 0.0,
+        note_delta_beat: 0.0,
+    }
+}
+
+fn resolve_text_style_paths(style: &mut CompiledTextStyle, var_index: &HashMap<String, usize>) {
+    if let Some(f) = &mut style.font {
+        f.resolve_paths(var_index);
+    }
+    if let Some(s) = &mut style.size {
+        s.resolve_paths(var_index);
+    }
+    if let Some(t) = &mut style.tracking {
+        t.resolve_paths(var_index);
+    }
+    if let Some(lh) = &mut style.line_height {
+        lh.resolve_paths(var_index);
+    }
+    if let Some(a) = &mut style.anchor {
+        a.resolve_paths(var_index);
+    }
+    for n in style.axes.values_mut() {
+        n.resolve_paths(var_index);
+    }
+    if let Some(c) = &mut style.color {
+        c.resolve_paths(var_index);
+    }
+    if let Some(st) = &mut style.stroke {
+        st.color.resolve_paths(var_index);
+        st.width.resolve_paths(var_index);
+    }
+}
+
+fn resolve_compiled_node_paths(
+    cn: &mut CompiledNode,
+    var_index: &HashMap<String, usize>,
+    scroll_index: &HashMap<String, usize>,
+) {
+    cn.transform.resolve_paths(var_index);
+    if let Some(z) = &mut cn.z_index {
+        z.resolve_paths(var_index);
+    }
+    if let Some(v) = &mut cn.visible {
+        v.resolve_paths(var_index);
+    }
+    if let Some(o) = &mut cn.opacity {
+        o.resolve_paths(var_index);
+    }
+    if let Some(c) = &mut cn.tint {
+        c.resolve_paths(var_index);
+    }
+    if let Some(t) = &mut cn.text {
+        t.resolve_paths(var_index);
+    }
+    if let Some(note) = &mut cn.note {
+        note.scroll_idx = note
+            .scroll_id
+            .as_deref()
+            .and_then(|sid| scroll_index.get(sid).copied());
+        if let Some(m) = &mut note.multiplier {
+            m.resolve_paths(var_index);
+        }
+        if let Some(o) = &mut note.offset {
+            o.resolve_paths(var_index);
+        }
+        if let Some(ht) = &mut note.hit_transform {
+            ht.resolve_paths(var_index);
+        }
+        if let Some(hr) = &mut note.hit_region {
+            hr.resolve_paths(var_index);
+        }
+        for hp in note.hit_phases.values_mut() {
+            hp.resolve_paths(var_index);
+        }
+        if let Some(fs) = &mut note.feedback_sound {
+            fs.resolve_paths(var_index);
+        }
+        if let Some(fg) = &mut note.feedback_gain {
+            fg.resolve_paths(var_index);
+        }
+        if let Some(fz) = &mut note.feedback_z_index {
+            fz.resolve_paths(var_index);
+        }
+        if let Some(ft) = &mut note.feedback_tint {
+            ft.resolve_paths(var_index);
+        }
+    }
+    match &mut cn.kind {
+        CompiledNodeKind::Shape {
+            geometry,
+            fill,
+            stroke_color,
+            stroke_width,
+        } => {
+            geometry.resolve_paths(var_index);
+            if let Some(f) = fill {
+                f.resolve_paths(var_index);
+            }
+            if let Some(sc) = stroke_color {
+                sc.resolve_paths(var_index);
+            }
+            if let Some(sw) = stroke_width {
+                sw.resolve_paths(var_index);
+            }
+        }
+        CompiledNodeKind::Image { size, .. } => {
+            size.resolve_paths(var_index);
+        }
+        CompiledNodeKind::Sprite { size, playback, .. }
+        | CompiledNodeKind::Video { size, playback, .. } => {
+            size.resolve_paths(var_index);
+            if let Some(p) = &mut playback.progress {
+                p.resolve_paths(var_index);
+            }
+        }
+        CompiledNodeKind::Text {
+            style,
+            runs,
+            box_size,
+            path,
+        } => {
+            resolve_text_style_paths(style, var_index);
+            for r in runs {
+                resolve_text_style_paths(&mut r.style, var_index);
+            }
+            if let Some(b) = box_size {
+                b.resolve_paths(var_index);
+            }
+            if let Some(pl) = path {
+                if let Some(s) = &mut pl.start_offset {
+                    s.resolve_paths(var_index);
+                }
+                if let Some(e) = &mut pl.end_offset {
+                    e.resolve_paths(var_index);
+                }
+                if let Some(b) = &mut pl.baseline {
+                    b.resolve_paths(var_index);
+                }
+                if let Some(r) = &mut pl.reverse {
+                    r.resolve_paths(var_index);
+                }
+            }
+        }
+        CompiledNodeKind::Group
+        | CompiledNodeKind::Hud { .. }
+        | CompiledNodeKind::Note
+        | CompiledNodeKind::Adjustment { .. } => {}
+    }
+    for m in &mut cn.masks {
+        match m {
+            CompiledMask::Clip { region, invert } => {
+                region.resolve_paths(var_index);
+                if let Some(inv) = invert {
+                    inv.resolve_paths(var_index);
+                }
+            }
+            CompiledMask::Mask {
+                region,
+                invert,
+                feather,
+                opacity,
+            } => {
+                region.resolve_paths(var_index);
+                if let Some(inv) = invert {
+                    inv.resolve_paths(var_index);
+                }
+                if let Some(f) = feather {
+                    f.resolve_paths(var_index);
+                }
+                if let Some(o) = opacity {
+                    o.resolve_paths(var_index);
+                }
+            }
+            CompiledMask::Alpha { invert, .. } | CompiledMask::Luma { invert, .. } => {
+                if let Some(inv) = invert {
+                    inv.resolve_paths(var_index);
+                }
+            }
+        }
+    }
+    for eff in &mut cn.effects {
+        if let Some(en) = &mut eff.enabled {
+            en.resolve_paths(var_index);
+        }
+        for p in eff.params.values_mut() {
+            p.resolve_paths(var_index);
+        }
+    }
+}
+
+fn compile_shape_spec(spec: &ShapeSpec) -> Result<CompiledShape, String> {
+    let transform = CompiledTransform::compile(&spec.transform, "/shape").map_err(|d| d.message)?;
+    let kind = match &spec.kind {
+        ShapeKindSpec::Empty => CompiledShapeKind::Empty,
+        ShapeKindSpec::Plane => CompiledShapeKind::Plane,
+        ShapeKindSpec::Strip {
+            axis,
+            half_width,
+            edge,
+        } => CompiledShapeKind::Strip {
+            axis: *axis,
+            half_width: CompiledNumber::compile(half_width)?,
+            edge: *edge,
+        },
+        ShapeKindSpec::HalfPlane {
+            normal,
+            offset,
+            edge,
+        } => CompiledShapeKind::HalfPlane {
+            normal: CompiledVec2::compile(normal)?,
+            offset: CompiledNumber::compile(offset)?,
+            edge: *edge,
+        },
+        ShapeKindSpec::Rect { size, edge } => CompiledShapeKind::Rect {
+            size: CompiledVec2::compile(size)?,
+            edge: *edge,
+        },
+        ShapeKindSpec::Circle { radius, edge } => CompiledShapeKind::Circle {
+            radius: CompiledNumber::compile(radius)?,
+            edge: *edge,
+        },
+        ShapeKindSpec::Polygon {
+            points,
+            fill_rule,
+            edge,
+        } => {
+            let mut pts = Vec::with_capacity(points.len());
+            for p in points {
+                pts.push(CompiledVec2::compile(p)?);
+            }
+            CompiledShapeKind::Polygon {
+                points: pts,
+                fill_rule: *fill_rule,
+                edge: *edge,
+            }
+        }
+        ShapeKindSpec::Path {
+            start,
+            segments,
+            closed,
+            fill_rule,
+            edge,
+        } => {
+            let st = CompiledVec2::compile(start)?;
+            let mut segs = Vec::with_capacity(segments.len());
+            for seg in segments {
+                let to = CompiledVec2::compile(&seg.to)?;
+                let ctrl = match &seg.controls {
+                    Some([c1, c2]) => {
+                        Some([CompiledVec2::compile(c1)?, CompiledVec2::compile(c2)?])
+                    }
+                    None => None,
+                };
+                segs.push((ctrl, to));
+            }
+            CompiledShapeKind::Path {
+                start: st,
+                segments: segs,
+                closed: *closed,
+                fill_rule: *fill_rule,
+                edge: *edge,
+            }
+        }
+        ShapeKindSpec::StrokePath { path, radius, edge } => CompiledShapeKind::StrokePath {
+            path: path.clone(),
+            radius: CompiledNumber::compile(radius)?,
+            edge: *edge,
+        },
+        ShapeKindSpec::Use { source } => CompiledShapeKind::Use {
+            source: source.clone(),
+        },
+        ShapeKindSpec::Union { inputs } => CompiledShapeKind::Union {
+            inputs: inputs.clone(),
+        },
+        ShapeKindSpec::Intersect { inputs } => CompiledShapeKind::Intersect {
+            inputs: inputs.clone(),
+        },
+        ShapeKindSpec::Subtract { inputs } => CompiledShapeKind::Subtract {
+            inputs: inputs.clone(),
+        },
+        ShapeKindSpec::Xor { inputs } => CompiledShapeKind::Xor {
+            inputs: inputs.clone(),
+        },
+    };
+    Ok(CompiledShape {
+        transform,
+        kind,
+        const_eval: None,
+    })
+}
+
+fn resolve_shape_paths(cs: &mut CompiledShape, var_index: &HashMap<String, usize>) {
+    cs.transform.resolve_paths(var_index);
+    match &mut cs.kind {
+        CompiledShapeKind::Empty
+        | CompiledShapeKind::Plane
+        | CompiledShapeKind::Use { .. }
+        | CompiledShapeKind::Union { .. }
+        | CompiledShapeKind::Intersect { .. }
+        | CompiledShapeKind::Subtract { .. }
+        | CompiledShapeKind::Xor { .. } => {}
+        CompiledShapeKind::Strip { half_width, .. } => half_width.resolve_paths(var_index),
+        CompiledShapeKind::HalfPlane { normal, offset, .. } => {
+            normal.resolve_paths(var_index);
+            offset.resolve_paths(var_index);
+        }
+        CompiledShapeKind::Rect { size, .. } => size.resolve_paths(var_index),
+        CompiledShapeKind::Circle { radius, .. } => radius.resolve_paths(var_index),
+        CompiledShapeKind::Polygon { points, .. } => {
+            for p in points {
+                p.resolve_paths(var_index);
+            }
+        }
+        CompiledShapeKind::Path {
+            start, segments, ..
+        } => {
+            start.resolve_paths(var_index);
+            for (ctrl, to) in segments {
+                if let Some([c1, c2]) = ctrl {
+                    c1.resolve_paths(var_index);
+                    c2.resolve_paths(var_index);
+                }
+                to.resolve_paths(var_index);
+            }
+        }
+        CompiledShapeKind::StrokePath { radius, .. } => radius.resolve_paths(var_index),
+    }
+}
+
+fn const_number(n: &CompiledNumber) -> Option<f64> {
+    match n {
+        CompiledNumber::Source(CompiledSource::Const(v)) => Some(*v),
+        _ => None,
+    }
+}
+
+fn const_vec2(v: &CompiledVec2) -> Option<[f64; 2]> {
+    match v {
+        CompiledVec2::Source(crate::channel::CompiledVec2Source::Const(p)) => Some(*p),
+        CompiledVec2::Source(crate::channel::CompiledVec2Source::Split { x, y }) => {
+            Some([const_number(x)?, const_number(y)?])
+        }
+        _ => None,
+    }
+}
+
+fn try_eval_const_shape(
+    shapes: &HashMap<String, CompiledShape>,
+    sid: &str,
+) -> Option<Arc<EvalShape>> {
+    let cs = shapes.get(sid)?;
+    if !cs.transform.is_const_identity() {
+        return None;
+    }
+    let kind = match &cs.kind {
+        CompiledShapeKind::Empty => EvalShapeKind::Empty,
+        CompiledShapeKind::Plane => EvalShapeKind::Plane,
+        CompiledShapeKind::Strip {
+            axis,
+            half_width,
+            edge,
+        } => EvalShapeKind::Strip {
+            axis: *axis,
+            half_width: const_number(half_width)?,
+            edge: *edge,
+        },
+        CompiledShapeKind::HalfPlane {
+            normal,
+            offset,
+            edge,
+        } => {
+            let n = const_vec2(normal)?;
+            let len = n[0].hypot(n[1]);
+            if len <= 1e-12 {
+                return None;
+            }
+            EvalShapeKind::HalfPlane {
+                unit_normal: [n[0] / len, n[1] / len],
+                offset: const_number(offset)?,
+                edge: *edge,
+            }
+        }
+        CompiledShapeKind::Rect { size, edge } => {
+            let sz = const_vec2(size)?;
+            EvalShapeKind::Rect {
+                half_size: [0.5 * sz[0], 0.5 * sz[1]],
+                edge: *edge,
+            }
+        }
+        CompiledShapeKind::Circle { radius, edge } => EvalShapeKind::Circle {
+            radius: const_number(radius)?,
+            edge: *edge,
+        },
+        CompiledShapeKind::Polygon {
+            points,
+            fill_rule,
+            edge,
+        } => {
+            let mut pts = Vec::with_capacity(points.len());
+            for p in points {
+                pts.push(const_vec2(p)?);
+            }
+            EvalShapeKind::Polygon {
+                points: pts,
+                fill_rule: *fill_rule,
+                edge: *edge,
+            }
+        }
+        CompiledShapeKind::Use { source } => {
+            EvalShapeKind::Use(Arc::clone(shapes.get(source)?.const_eval.as_ref()?))
+        }
+        _ => return None,
+    };
+    Some(Arc::new(EvalShape::new(Mat2D::IDENTITY, kind)))
+}
+
+fn collect_shape_spec_deps(spec: &ShapeSpec) -> ExprDeps {
+    let mut deps = collect_transform_deps(&spec.transform, "").unwrap_or_default();
+    match &spec.kind {
+        ShapeKindSpec::Strip { half_width, .. } => {
+            if let Ok(d) = collect_p_number_deps(half_width, "") {
+                deps.merge(&d);
+            }
+        }
+        ShapeKindSpec::HalfPlane { normal, offset, .. } => {
+            if let Ok(d) = collect_p_vec2_deps(normal, "") {
+                deps.merge(&d);
+            }
+            if let Ok(d) = collect_p_number_deps(offset, "") {
+                deps.merge(&d);
+            }
+        }
+        ShapeKindSpec::Rect { size, .. } => {
+            if let Ok(d) = collect_p_vec2_deps(size, "") {
+                deps.merge(&d);
+            }
+        }
+        ShapeKindSpec::Circle { radius, .. } | ShapeKindSpec::StrokePath { radius, .. } => {
+            if let Ok(d) = collect_p_number_deps(radius, "") {
+                deps.merge(&d);
+            }
+        }
+        ShapeKindSpec::Polygon { points, .. } => {
+            for p in points {
+                if let Ok(d) = collect_p_vec2_deps(p, "") {
+                    deps.merge(&d);
+                }
+            }
+        }
+        ShapeKindSpec::Path {
+            start, segments, ..
+        } => {
+            if let Ok(d) = collect_p_vec2_deps(start, "") {
+                deps.merge(&d);
+            }
+            for seg in segments {
+                if let Ok(d) = collect_p_vec2_deps(&seg.to, "") {
+                    deps.merge(&d);
+                }
+                if let Some([c1, c2]) = &seg.controls {
+                    if let Ok(d) = collect_p_vec2_deps(c1, "") {
+                        deps.merge(&d);
+                    }
+                    if let Ok(d) = collect_p_vec2_deps(c2, "") {
+                        deps.merge(&d);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    deps
 }
 
 impl<'a> PoseView<'a> {
@@ -2898,6 +4574,49 @@ impl<'a> PoseView<'a> {
         match self {
             Self::Partial(nodes) => nodes.get(idx)?.as_ref(),
             Self::Ready(nodes) => nodes.get(idx),
+            Self::ReadyFlagged(nodes, ready) => {
+                if *ready.get(idx)? {
+                    nodes.get(idx)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Variable value lookup backed either by a legacy `BTreeMap` or a dense index slice.
+#[derive(Clone, Copy)]
+pub enum VarLookup<'a> {
+    Map(&'a BTreeMap<String, ExprValue>),
+    Dense(&'a [Option<ExprValue>]),
+    DenseGen(&'a [Option<ExprValue>], &'a [u64], u64),
+}
+
+impl<'a> VarLookup<'a> {
+    #[inline]
+    pub fn get_by_idx(self, compiled: &CompiledProject, idx: usize) -> Option<&'a ExprValue> {
+        match self {
+            Self::Dense(slice) => slice.get(idx)?.as_ref(),
+            Self::DenseGen(slice, gens, cur) => {
+                if *gens.get(idx)? == cur {
+                    slice.get(idx)?.as_ref()
+                } else {
+                    None
+                }
+            }
+            Self::Map(map) => compiled.var_order.get(idx).and_then(|name| map.get(name)),
+        }
+    }
+
+    #[inline]
+    pub fn get_by_name(self, compiled: &CompiledProject, name: &str) -> Option<&'a ExprValue> {
+        match self {
+            Self::Map(map) => map.get(name),
+            Self::Dense(_) | Self::DenseGen(_, _, _) => {
+                let &idx = compiled.var_index.get(name)?;
+                self.get_by_idx(compiled, idx)
+            }
         }
     }
 }
@@ -2908,7 +4627,7 @@ pub struct ProjectEvalEnv<'a> {
     pub stage: Option<StageLayout>,
     pub viewport_aspect: f64,
     pub rule_snap: &'a RuleEvalSnapshot,
-    pub var_values: &'a BTreeMap<String, ExprValue>,
+    pub var_values: VarLookup<'a>,
     pub node_poses: PoseView<'a>,
     pub self_idx: Option<usize>,
     pub parent_idx: Option<usize>,
@@ -3047,7 +4766,7 @@ impl<'a> ExprEnv for ProjectEvalEnv<'a> {
             "vars" => {
                 let v = self
                     .var_values
-                    .get(&segs[1])
+                    .get_by_name(self.compiled, &segs[1])
                     .ok_or_else(|| format!("var `{}` is not available in this phase", segs[1]))?;
                 apply_swizzle_val(v, &segs[2..])
             }
@@ -3119,6 +4838,102 @@ impl<'a> ExprEnv for ProjectEvalEnv<'a> {
         }
     }
 
+    #[inline]
+    fn resolve_fast(&self, path: ResolvedPath) -> Result<ExprValue, String> {
+        match path {
+            ResolvedPath::Beat => Ok(ExprValue::Number(self.tctx.beat)),
+            ResolvedPath::Second => Ok(ExprValue::Number(self.tctx.second)),
+            ResolvedPath::DeltaBeat => Ok(ExprValue::Number(self.tctx.delta_beat)),
+            ResolvedPath::Distance => Ok(ExprValue::Number(self.tctx.distance)),
+            ResolvedPath::Index => Ok(ExprValue::Number(self.tctx.index)),
+            ResolvedPath::Progress => Ok(ExprValue::Number(self.tctx.progress)),
+            ResolvedPath::BaseScore => Ok(ExprValue::Int(self.rule_snap.base_score)),
+            ResolvedPath::ChartScore => Ok(ExprValue::Int(self.rule_snap.chart_score)),
+            ResolvedPath::AutoProgress => {
+                let p = self
+                    .auto_progress
+                    .ok_or("`autoProgress` is only available inside media playback.progress")?;
+                Ok(ExprValue::Number(p))
+            }
+            ResolvedPath::Viewport => Ok(ExprValue::Ratio(self.viewport_aspect)),
+            ResolvedPath::StageWidth => {
+                let st = self
+                    .stage
+                    .ok_or("`stage` is not yet solved in this phase")?;
+                Ok(ExprValue::Number(st.stage_du[0]))
+            }
+            ResolvedPath::StageHeight => {
+                let st = self
+                    .stage
+                    .ok_or("`stage` is not yet solved in this phase")?;
+                Ok(ExprValue::Number(st.stage_du[1]))
+            }
+            ResolvedPath::ModeComboTint => {
+                if self.rule_snap.rule_mode {
+                    return Err("`mode.comboTint` cannot be read in rule context".to_string());
+                }
+                Ok(ExprValue::Color(self.rule_snap.combo_tint))
+            }
+            ResolvedPath::Var(idx) => {
+                let v = self
+                    .var_values
+                    .get_by_idx(self.compiled, idx)
+                    .ok_or_else(|| "var is not available in this phase".to_string())?;
+                Ok(v.clone())
+            }
+            ResolvedPath::VarSwizzle(idx, sw) => {
+                let v = self
+                    .var_values
+                    .get_by_idx(self.compiled, idx)
+                    .ok_or_else(|| "var is not available in this phase".to_string())?;
+                let vec = v.as_vec2()?;
+                Ok(ExprValue::Number(if sw == 0 { vec[0] } else { vec[1] }))
+            }
+        }
+    }
+
+    #[inline]
+    fn resolve_fast_f64(&self, path: ResolvedPath) -> Result<f64, String> {
+        match path {
+            ResolvedPath::Beat => Ok(self.tctx.beat),
+            ResolvedPath::Second => Ok(self.tctx.second),
+            ResolvedPath::DeltaBeat => Ok(self.tctx.delta_beat),
+            ResolvedPath::Distance => Ok(self.tctx.distance),
+            ResolvedPath::Index => Ok(self.tctx.index),
+            ResolvedPath::Progress => Ok(self.tctx.progress),
+            ResolvedPath::BaseScore => Ok(self.rule_snap.base_score as f64),
+            ResolvedPath::ChartScore => Ok(self.rule_snap.chart_score as f64),
+            ResolvedPath::AutoProgress => self.auto_progress.ok_or_else(|| {
+                "`autoProgress` is only available inside media playback.progress".to_string()
+            }),
+            ResolvedPath::Viewport => Ok(self.viewport_aspect),
+            ResolvedPath::StageWidth => Ok(self
+                .stage
+                .ok_or("`stage` is not yet solved in this phase")?
+                .stage_du[0]),
+            ResolvedPath::StageHeight => Ok(self
+                .stage
+                .ok_or("`stage` is not yet solved in this phase")?
+                .stage_du[1]),
+            ResolvedPath::Var(idx) => {
+                let v = self
+                    .var_values
+                    .get_by_idx(self.compiled, idx)
+                    .ok_or_else(|| "var is not available in this phase".to_string())?;
+                v.as_number()
+            }
+            ResolvedPath::VarSwizzle(idx, sw) => {
+                let v = self
+                    .var_values
+                    .get_by_idx(self.compiled, idx)
+                    .ok_or_else(|| "var is not available in this phase".to_string())?;
+                let vec = v.as_vec2()?;
+                Ok(if sw == 0 { vec[0] } else { vec[1] })
+            }
+            ResolvedPath::ModeComboTint => self.resolve_fast(path)?.as_number(),
+        }
+    }
+
     fn resolve_path_shape(&self, shape_name: &str) -> Result<Arc<EvalPath>, String> {
         self.compiled.eval_path_by_id(shape_name, &self.tctx, self)
     }
@@ -3180,8 +4995,8 @@ fn eval_bool_source(
 ) -> Result<bool, String> {
     match s {
         CompiledSource::Const(b) => Ok(*b),
-        CompiledSource::Track(t) => Ok(eval_discrete_track(t, tctx.domain_value(t.over))),
-        CompiledSource::Expr(e) => eval_expr(e, env)?.as_bool(),
+        CompiledSource::Track(t) => Ok(t.eval_discrete(tctx.domain_value(t.over))),
+        CompiledSource::Expr(e) => eval_expr_bool(e, env),
     }
 }
 
@@ -3192,7 +5007,7 @@ pub fn eval_int_source(
 ) -> Result<i64, String> {
     match s {
         CompiledSource::Const(i) => Ok(*i),
-        CompiledSource::Track(t) => Ok(eval_discrete_track(t, tctx.domain_value(t.over))),
+        CompiledSource::Track(t) => Ok(t.eval_discrete(tctx.domain_value(t.over))),
         CompiledSource::Expr(e) => eval_expr(e, env)?.as_int(),
     }
 }
@@ -3204,7 +5019,7 @@ pub fn eval_text_source(
 ) -> Result<String, String> {
     match s {
         CompiledSource::Const(v) => Ok(v.clone()),
-        CompiledSource::Track(t) => Ok(eval_discrete_track(t, tctx.domain_value(t.over))),
+        CompiledSource::Track(t) => Ok(t.eval_discrete(tctx.domain_value(t.over))),
         CompiledSource::Expr(e) => eval_expr(e, env)?.as_text().map(ToString::to_string),
     }
 }
@@ -3216,7 +5031,7 @@ pub fn eval_asset_source(
 ) -> Result<String, String> {
     match s {
         CompiledSource::Const(v) => Ok(v.clone()),
-        CompiledSource::Track(t) => Ok(eval_discrete_track(t, tctx.domain_value(t.over))),
+        CompiledSource::Track(t) => Ok(t.eval_discrete(tctx.domain_value(t.over))),
         CompiledSource::Expr(e) => eval_expr(e, env)?.as_asset().map(ToString::to_string),
     }
 }
@@ -3228,7 +5043,7 @@ pub fn eval_nullable_asset_source(
 ) -> Result<Option<String>, String> {
     match s {
         CompiledSource::Const(v) => Ok(v.clone()),
-        CompiledSource::Track(t) => Ok(eval_discrete_track(t, tctx.domain_value(t.over))),
+        CompiledSource::Track(t) => Ok(t.eval_discrete(tctx.domain_value(t.over))),
         CompiledSource::Expr(e) => eval_expr(e, env)?
             .as_asset()
             .map(|id| Some(id.to_string())),
@@ -3248,7 +5063,7 @@ fn eval_region_source_with_env(
             Ok(Arc::new(EvalRegion::place(shape, space_mat)))
         }
         CompiledSource::Track(t) => {
-            let lit = eval_discrete_track(t, tctx.domain_value(t.over));
+            let lit = t.eval_discrete(tctx.domain_value(t.over));
             let shape = env.compiled.eval_shape_by_id(&lit.shape, tctx, env)?;
             let space_mat = env.resolve_space_matrix(lit.space.as_deref(), default_space)?;
             Ok(Arc::new(EvalRegion::place(shape, space_mat)))

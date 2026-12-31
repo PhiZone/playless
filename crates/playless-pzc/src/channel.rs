@@ -5,7 +5,7 @@ use crate::ast::{
     Axis, Ease, KeyAt, Keyframe, LayerOp, LinearColor, PColor, PNumber, PVec2, ScrollUnit, Source,
     Track, TrackOver, Vec2LayerValue, Vec2Source,
 };
-use crate::expr::{ExprAst, ExprEnv, ExprValue, eval_expr, parse_expr};
+use crate::expr::{ExprAst, ExprEnv, ExprValue, eval_expr, eval_expr_f64, parse_expr};
 use crate::timing::PhizoneTimeline;
 
 /// Evaluates cubic bezier Y(x) for control points `(0,0), (x1,y1), (x2,y2), (1,1)` with `x in [0,1]`.
@@ -505,13 +505,156 @@ pub fn blend_color(op: LayerOp, v: LinearColor, a: LinearColor, weight: f64) -> 
 }
 
 // ============================================================================
-// Compiled Properties (Pre-Parsed Expressions for Zero Per-Frame Parsing)
+// Compiled Properties (Pre-Parsed Expressions & Dense Knot Tables)
 // ============================================================================
+
+/// Precomputed keyframe track with dense `f64` knot array and cached `easeRange` normalization
+/// parameters (`[l, r - l, el, 1.0 / (er - el)]`) for cache-friendly, division-free lookup.
+#[derive(Clone, Debug)]
+pub struct CompiledTrack<T> {
+    pub track: Track<T>,
+    xs: Vec<f64>,
+    /// Populated only when at least one keyframe specifies `ease_range`; empty otherwise.
+    ease_ranges: Vec<Option<[f64; 4]>>,
+}
+
+impl<T> std::ops::Deref for CompiledTrack<T> {
+    type Target = Track<T>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.track
+    }
+}
+
+impl<T: Clone> CompiledTrack<T> {
+    pub fn compile(track: Track<T>) -> Result<Self, String> {
+        let mut xs = Vec::with_capacity(track.keys.len());
+        let mut has_any_range = false;
+        for k in &track.keys {
+            xs.push(k.at.as_f64());
+            if let (Some(e), Some(r)) = (k.ease, k.ease_range) {
+                let _ = eval_clipped_ease(e, Some(r), 0.5)?;
+                has_any_range = true;
+            }
+        }
+        let ease_ranges = if has_any_range {
+            let mut er = Vec::with_capacity(track.keys.len());
+            for k in &track.keys {
+                if let (Some(e), Some([l, r])) = (k.ease, k.ease_range) {
+                    let el = eval_raw_ease(e, l);
+                    let e_hi = eval_raw_ease(e, r);
+                    let inv_denom = 1.0 / (e_hi - el);
+                    er.push(Some([l, r - l, el, inv_denom]));
+                } else {
+                    er.push(None);
+                }
+            }
+            er
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            track,
+            xs,
+            ease_ranges,
+        })
+    }
+
+    /// Evaluates a discrete (step-only) compiled track using the dense `xs` knot array.
+    #[inline]
+    pub fn eval_discrete(&self, x: f64) -> T {
+        const KNOT_EPS: f64 = 1e-8;
+        let xs = &self.xs;
+        let keys = &self.track.keys;
+        debug_assert!(!xs.is_empty());
+        if x < xs[0] - KNOT_EPS {
+            return keys[0].value.clone();
+        }
+        let idx = xs
+            .partition_point(|&kx| kx <= x + KNOT_EPS)
+            .saturating_sub(1);
+        keys[idx].value.clone()
+    }
+}
+
+impl<T: Interpolatable> CompiledTrack<T> {
+    /// Evaluates a continuous compiled track using the dense `xs` knot array and cached `easeRange`.
+    #[inline]
+    pub fn eval_continuous_sided(&self, x: f64, left_limit: bool) -> Result<T, String> {
+        const KNOT_EPS: f64 = 1e-8;
+        let xs = &self.xs;
+        let keys = &self.track.keys;
+        let n = xs.len();
+        debug_assert!(n > 0);
+        let first_x = xs[0];
+        if x < first_x - KNOT_EPS || ((x - first_x).abs() <= KNOT_EPS && !left_limit) {
+            return Ok(keys[0].value.clone());
+        }
+        let last_x = xs[n - 1];
+        if x > last_x + KNOT_EPS {
+            return Ok(keys[n - 1].value.clone());
+        }
+        if (x - last_x).abs() <= KNOT_EPS {
+            if left_limit && n >= 2 {
+                let prev = &keys[n - 2];
+                if matches!(prev.ease, Some(Ease::Step)) {
+                    return Ok(prev.value.clone());
+                }
+                return Ok(keys[n - 1]
+                    .incoming
+                    .clone()
+                    .unwrap_or_else(|| keys[n - 1].value.clone()));
+            }
+            return Ok(keys[n - 1].value.clone());
+        }
+
+        let mut idx = xs
+            .partition_point(|&kx| kx <= x + KNOT_EPS)
+            .saturating_sub(1);
+        if left_limit && idx > 0 && (xs[idx] - x).abs() <= KNOT_EPS {
+            idx -= 1;
+            let left = &keys[idx];
+            let right = &keys[idx + 1];
+            if matches!(left.ease, Some(Ease::Step)) {
+                return Ok(left.value.clone());
+            }
+            return Ok(right
+                .incoming
+                .clone()
+                .unwrap_or_else(|| right.value.clone()));
+        }
+        if idx + 1 >= n {
+            return Ok(keys[n - 1].value.clone());
+        }
+
+        let a = xs[idx];
+        let left = &keys[idx];
+        if x <= a {
+            return Ok(left.value.clone());
+        }
+        let ease = left.ease.unwrap_or(Ease::Linear);
+        if ease == Ease::Step {
+            return Ok(left.value.clone());
+        }
+        let b = xs[idx + 1];
+        let u = ((x - a) / (b - a)).clamp(0.0, 1.0);
+        let p = if !self.ease_ranges.is_empty()
+            && let Some([l, span, el, inv_denom]) = self.ease_ranges[idx]
+        {
+            (eval_raw_ease(ease, l + span * u) - el) * inv_denom
+        } else {
+            eval_raw_ease(ease, u)
+        };
+        let right = &keys[idx + 1];
+        let target = right.incoming.as_ref().unwrap_or(&right.value);
+        Ok(left.value.lerp_to(target, p))
+    }
+}
 
 #[derive(Clone, Debug)]
 pub enum CompiledSource<T> {
     Const(T),
-    Track(Track<T>),
+    Track(CompiledTrack<T>),
     Expr(ExprAst),
 }
 
@@ -519,15 +662,7 @@ impl<T: Clone> CompiledSource<T> {
     pub fn compile(src: &Source<T>) -> Result<Self, String> {
         match src {
             Source::Const(v) => Ok(Self::Const(v.clone())),
-            Source::Track(t) => {
-                // Validate easeRange denominators at compile time!
-                for k in &t.keys {
-                    if let (Some(e), Some(r)) = (k.ease, k.ease_range) {
-                        let _ = eval_clipped_ease(e, Some(r), 0.5)?;
-                    }
-                }
-                Ok(Self::Track(t.clone()))
-            }
+            Source::Track(t) => Ok(Self::Track(CompiledTrack::compile(t.clone())?)),
             Source::Expr(s) => Ok(Self::Expr(parse_expr(s)?)),
         }
     }
@@ -553,7 +688,7 @@ pub enum CompiledNumber {
 #[derive(Clone, Debug)]
 pub enum CompiledVec2Source {
     Const([f64; 2]),
-    Track(Track<[f64; 2]>),
+    Track(CompiledTrack<[f64; 2]>),
     Expr(ExprAst),
     Split {
         x: Box<CompiledNumber>,
@@ -601,7 +736,30 @@ pub enum CompiledColor {
     },
 }
 
+impl<T> CompiledSource<T> {
+    pub fn resolve_paths(&mut self, var_index: &std::collections::HashMap<String, usize>) {
+        if let Self::Expr(ast) = self {
+            ast.resolve_paths(var_index);
+        }
+    }
+}
+
 impl CompiledNumber {
+    pub fn resolve_paths(&mut self, var_index: &std::collections::HashMap<String, usize>) {
+        match self {
+            Self::Source(s) => s.resolve_paths(var_index),
+            Self::Layered { base, layers } => {
+                base.resolve_paths(var_index);
+                for l in layers {
+                    if let Some(w) = &mut l.weight {
+                        w.resolve_paths(var_index);
+                    }
+                    l.value.resolve_paths(var_index);
+                }
+            }
+        }
+    }
+
     pub fn compile(p: &PNumber) -> Result<Self, String> {
         match p {
             PNumber::Source(s) => Ok(Self::Source(CompiledSource::compile(s)?)),
@@ -637,6 +795,21 @@ impl CompiledNumber {
             Self::Source(s) => eval_num_source(s, tctx, env, left_limit),
             Self::Layered { base, layers } => {
                 let mut cur = eval_num_source(base, tctx, env, left_limit)?;
+                let has_expr = layers.iter().any(|l| {
+                    matches!(l.value, CompiledSource::Expr(_))
+                        || matches!(l.weight, Some(CompiledSource::Expr(_)))
+                });
+                if !has_expr {
+                    for l in layers {
+                        let w = match &l.weight {
+                            Some(ws) => eval_num_source(ws, tctx, env, left_limit)?,
+                            None => 1.0,
+                        };
+                        let a = eval_num_source(&l.value, tctx, env, left_limit)?;
+                        cur = blend_scalar(l.op, cur, a, w);
+                    }
+                    return Ok(cur);
+                }
                 let mut results: Vec<(&str, ExprValue)> = Vec::with_capacity(layers.len());
                 for l in layers {
                     let layer_env = LayerOverlayEnv {
@@ -662,19 +835,23 @@ impl CompiledVec2Source {
     pub fn compile(s: &Vec2Source) -> Result<Self, String> {
         match s {
             Vec2Source::Const(v) => Ok(Self::Const(*v)),
-            Vec2Source::Track(t) => {
-                for k in &t.keys {
-                    if let (Some(e), Some(r)) = (k.ease, k.ease_range) {
-                        let _ = eval_clipped_ease(e, Some(r), 0.5)?;
-                    }
-                }
-                Ok(Self::Track(t.clone()))
-            }
+            Vec2Source::Track(t) => Ok(Self::Track(CompiledTrack::compile(t.clone())?)),
             Vec2Source::Expr(e) => Ok(Self::Expr(parse_expr(e)?)),
             Vec2Source::Split { x, y } => Ok(Self::Split {
                 x: Box::new(CompiledNumber::compile(x)?),
                 y: Box::new(CompiledNumber::compile(y)?),
             }),
+        }
+    }
+
+    pub fn resolve_paths(&mut self, var_index: &std::collections::HashMap<String, usize>) {
+        match self {
+            Self::Expr(e) => e.resolve_paths(var_index),
+            Self::Split { x, y } => {
+                x.resolve_paths(var_index);
+                y.resolve_paths(var_index);
+            }
+            Self::Const(_) | Self::Track(_) => {}
         }
     }
 
@@ -686,7 +863,7 @@ impl CompiledVec2Source {
     ) -> Result<[f64; 2], String> {
         match self {
             Self::Const(v) => Ok(*v),
-            Self::Track(t) => eval_continuous_track_sided(t, tctx.domain_value(t.over), left_limit),
+            Self::Track(t) => t.eval_continuous_sided(tctx.domain_value(t.over), left_limit),
             Self::Expr(e) => eval_expr(e, env)?.as_vec2(),
             Self::Split { x, y } => Ok([
                 x.eval_sided(tctx, env, left_limit)?,
@@ -697,6 +874,24 @@ impl CompiledVec2Source {
 }
 
 impl CompiledVec2 {
+    pub fn resolve_paths(&mut self, var_index: &std::collections::HashMap<String, usize>) {
+        match self {
+            Self::Source(s) => s.resolve_paths(var_index),
+            Self::Layered { base, layers } => {
+                base.resolve_paths(var_index);
+                for l in layers {
+                    if let Some(w) = &mut l.weight {
+                        w.resolve_paths(var_index);
+                    }
+                    match &mut l.value {
+                        CompiledVec2LayerValue::Vec2(vs) => vs.resolve_paths(var_index),
+                        CompiledVec2LayerValue::Axis(_, ns) => ns.resolve_paths(var_index),
+                    }
+                }
+            }
+        }
+    }
+
     pub fn compile(p: &PVec2) -> Result<Self, String> {
         match p {
             PVec2::Source(s) => Ok(Self::Source(CompiledVec2Source::compile(s)?)),
@@ -740,6 +935,46 @@ impl CompiledVec2 {
             Self::Source(s) => s.eval_sided(tctx, env, left_limit),
             Self::Layered { base, layers } => {
                 let mut cur = base.eval_sided(tctx, env, left_limit)?;
+                let has_expr = layers.iter().any(|l| {
+                    matches!(l.weight, Some(CompiledSource::Expr(_)))
+                        || match &l.value {
+                            CompiledVec2LayerValue::Vec2(CompiledVec2Source::Expr(_)) => true,
+                            CompiledVec2LayerValue::Vec2(CompiledVec2Source::Split { .. }) => true,
+                            CompiledVec2LayerValue::Axis(_, CompiledSource::Expr(_)) => true,
+                            _ => false,
+                        }
+                });
+                if !has_expr {
+                    for l in layers {
+                        match &l.value {
+                            CompiledVec2LayerValue::Vec2(vs) => {
+                                let w = match &l.weight {
+                                    Some(ws) => eval_num_source(ws, tctx, env, left_limit)?,
+                                    None => 1.0,
+                                };
+                                let a = vs.eval_sided(tctx, env, left_limit)?;
+                                cur = blend_vec2(l.op, cur, a, w);
+                            }
+                            CompiledVec2LayerValue::Axis(axis, ns) => {
+                                let comp = match axis {
+                                    Axis::X => cur[0],
+                                    Axis::Y => cur[1],
+                                };
+                                let w = match &l.weight {
+                                    Some(ws) => eval_num_source(ws, tctx, env, left_limit)?,
+                                    None => 1.0,
+                                };
+                                let a = eval_num_source(ns, tctx, env, left_limit)?;
+                                let updated = blend_scalar(l.op, comp, a, w);
+                                match axis {
+                                    Axis::X => cur[0] = updated,
+                                    Axis::Y => cur[1] = updated,
+                                }
+                            }
+                        }
+                    }
+                    return Ok(cur);
+                }
                 let mut results: Vec<(&str, ExprValue)> = Vec::with_capacity(layers.len());
                 for l in layers {
                     match &l.value {
@@ -787,6 +1022,21 @@ impl CompiledVec2 {
 }
 
 impl CompiledColor {
+    pub fn resolve_paths(&mut self, var_index: &std::collections::HashMap<String, usize>) {
+        match self {
+            Self::Source(s) => s.resolve_paths(var_index),
+            Self::Layered { base, layers } => {
+                base.resolve_paths(var_index);
+                for l in layers {
+                    if let Some(w) = &mut l.weight {
+                        w.resolve_paths(var_index);
+                    }
+                    l.value.resolve_paths(var_index);
+                }
+            }
+        }
+    }
+
     pub fn compile(p: &PColor) -> Result<Self, String> {
         match p {
             PColor::Source(s) => Ok(Self::Source(CompiledSource::compile(s)?)),
@@ -813,6 +1063,21 @@ impl CompiledColor {
             Self::Source(s) => eval_color_source(s, tctx, env),
             Self::Layered { base, layers } => {
                 let mut cur = eval_color_source(base, tctx, env)?;
+                let has_expr = layers.iter().any(|l| {
+                    matches!(l.value, CompiledSource::Expr(_))
+                        || matches!(l.weight, Some(CompiledSource::Expr(_)))
+                });
+                if !has_expr {
+                    for l in layers {
+                        let w = match &l.weight {
+                            Some(ws) => eval_num_source(ws, tctx, env, false)?,
+                            None => 1.0,
+                        };
+                        let a = eval_color_source(&l.value, tctx, env)?;
+                        cur = blend_color(l.op, cur, a, w);
+                    }
+                    return Ok(cur);
+                }
                 let mut results: Vec<(&str, ExprValue)> = Vec::with_capacity(layers.len());
                 for l in layers {
                     let layer_env = LayerOverlayEnv {
@@ -843,9 +1108,9 @@ pub fn eval_num_source(
     match s {
         CompiledSource::Const(v) => Ok(*v),
         CompiledSource::Track(t) => {
-            eval_continuous_track_sided(t, tctx.domain_value(t.over), left_limit)
+            t.eval_continuous_sided(tctx.domain_value(t.over), left_limit)
         }
-        CompiledSource::Expr(e) => eval_expr(e, env)?.as_number(),
+        CompiledSource::Expr(e) => eval_expr_f64(e, env),
     }
 }
 
@@ -856,7 +1121,7 @@ pub fn eval_color_source(
 ) -> Result<LinearColor, String> {
     match s {
         CompiledSource::Const(v) => Ok(*v),
-        CompiledSource::Track(t) => eval_continuous_track(t, tctx.domain_value(t.over)),
+        CompiledSource::Track(t) => t.eval_continuous_sided(tctx.domain_value(t.over), false),
         CompiledSource::Expr(e) => eval_expr(e, env)?.as_color(),
     }
 }
@@ -882,6 +1147,14 @@ impl<'a> ExprEnv for LayerOverlayEnv<'a> {
             ));
         }
         self.inner.resolve_path(segs)
+    }
+
+    fn resolve_fast(&self, path: crate::expr::ResolvedPath) -> Result<ExprValue, String> {
+        self.inner.resolve_fast(path)
+    }
+
+    fn resolve_fast_f64(&self, path: crate::expr::ResolvedPath) -> Result<f64, String> {
+        self.inner.resolve_fast_f64(path)
     }
 
     fn resolve_path_shape(
@@ -1024,6 +1297,16 @@ impl CompiledScroll {
         let u = match self.unit {
             ScrollUnit::DuPerSecond => time_sec,
             ScrollUnit::DuPerBeat => timeline.beat_at_sec(time_sec),
+        };
+        self.integral_at(u)
+    }
+
+    /// Evaluates `S(t)` using precomputed `(time_sec, beat)` to avoid repeated timeline lookups.
+    #[inline]
+    pub fn position_at_sec_beat(&self, time_sec: f64, beat: f64) -> f64 {
+        let u = match self.unit {
+            ScrollUnit::DuPerSecond => time_sec,
+            ScrollUnit::DuPerBeat => beat,
         };
         self.integral_at(u)
     }

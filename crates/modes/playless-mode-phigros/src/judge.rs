@@ -317,6 +317,14 @@ pub struct JudgeEngine {
     /// Mapping from asset ID -> hitsound audio slot ID.
     pub custom_hitsound_slots: HashMap<String, u32>,
     pub suppress_sound_and_fx_until_ns: Option<i64>,
+    /// Reusable scratch buffer for targeted hit-effect pose evaluation.
+    hit_eval_scratch: crate::pzc::SceneEvalScratch,
+    /// Prefix index of contiguous completed playable notes for O(1) autoplay stepping.
+    autoplay_cursor: usize,
+    /// Indices into `playable_notes` of Hold notes (sorted by `at_ns`).
+    hold_playable_indices: Vec<usize>,
+    /// Prefix index into `hold_playable_indices` of holds whose ticks have all been emitted.
+    hold_tick_cursor: usize,
 }
 
 impl JudgeEngine {
@@ -383,6 +391,12 @@ impl JudgeEngine {
         let initial_state = compiled.project.rules.state.clone();
         let hook_once_run = vec![false; compiled.hooks.len()];
 
+        let hold_playable_indices: Vec<usize> = playable_notes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| (n.note_type == NoteType::Hold).then_some(i))
+            .collect();
+
         Self {
             playable_notes,
             node_to_playable,
@@ -424,6 +438,10 @@ impl JudgeEngine {
             emitted_audio_keys: HashSet::new(),
             custom_hitsound_slots: HashMap::new(),
             suppress_sound_and_fx_until_ns: None,
+            hit_eval_scratch: crate::pzc::SceneEvalScratch::default(),
+            autoplay_cursor: 0,
+            hold_playable_indices,
+            hold_tick_cursor: 0,
         }
     }
 
@@ -631,6 +649,8 @@ impl JudgeEngine {
             self.generation = next_gen;
             self.aborted = None;
             self.emitted_audio_keys.clear();
+            self.autoplay_cursor = 0;
+            self.hold_tick_cursor = 0;
             return;
         }
         let autoplay = self.autoplay;
@@ -949,34 +969,61 @@ impl JudgeEngine {
         let due = self
             .playable_notes
             .partition_point(|n| n.info.at_ns <= music_time_ns);
-        if !self.notes[..due]
-            .iter()
-            .enumerate()
-            .any(|(i, state)| match state.phase {
-                NotePhase::Completed(_) => false,
-                NotePhase::Pending => true,
-                NotePhase::Holding => {
-                    let info = &self.playable_notes[i].info;
-                    music_time_ns >= info.until_ns.unwrap_or(info.at_ns)
-                }
-            })
+        while self.autoplay_cursor < due
+            && matches!(
+                self.notes[self.autoplay_cursor].phase,
+                NotePhase::Completed(_)
+            )
         {
+            self.autoplay_cursor += 1;
+        }
+        let scan_start = self.autoplay_cursor;
+        let mut any_due = false;
+        let mut needs_scene_for_audio = false;
+        for i in scan_start..due {
+            let state = self.notes[i];
+            let entry = &self.playable_notes[i];
+            match state.phase {
+                NotePhase::Completed(_) => {}
+                NotePhase::Pending => {
+                    any_due = true;
+                    let emit_snd = self.emit_autoplay_hitsounds
+                        && self
+                            .suppress_sound_and_fx_until_ns
+                            .is_none_or(|s| entry.info.at_ns > s);
+                    if emit_snd && note_audio_needs_scene(&entry.info) {
+                        needs_scene_for_audio = true;
+                    }
+                }
+                NotePhase::Holding => {
+                    if music_time_ns >= entry.info.until_ns.unwrap_or(entry.info.at_ns) {
+                        any_due = true;
+                    }
+                }
+            }
+        }
+        if !any_due {
             return Ok(());
         }
         let mut batch_finals: Vec<(usize, PhigrosGrade, f64)> = Vec::new();
-        let snap = self.rule_snapshot();
-        let (stage, vars, poses) = compiled
-            .eval_scene_at(music_time_ns, output_px, &snap)
-            .map_err(|reason| {
-                let err = RuleAbort {
-                    time_ns: music_time_ns,
-                    reason,
-                };
-                self.aborted = Some(err.clone());
-                err
-            })?;
+        let scene_for_audio = if needs_scene_for_audio {
+            let snap = self.rule_snapshot();
+            let (stage, vars, poses) = compiled
+                .eval_scene_at(music_time_ns, output_px, &snap)
+                .map_err(|reason| {
+                    let err = RuleAbort {
+                        time_ns: music_time_ns,
+                        reason,
+                    };
+                    self.aborted = Some(err.clone());
+                    err
+                })?;
+            Some((snap, stage, vars, poses))
+        } else {
+            None
+        };
 
-        for i in 0..due {
+        for i in scan_start..due {
             let note_type = self.playable_notes[i].note_type;
             let at_ns = self.playable_notes[i].info.at_ns;
             let until_ns = self.playable_notes[i].info.until_ns.unwrap_or(at_ns);
@@ -998,9 +1045,13 @@ impl JudgeEngine {
                                 .suppress_sound_and_fx_until_ns
                                 .is_none_or(|s| at_ns > s);
                         if emit_snd {
-                            self.emit_hitsound(
-                                compiled, i, at_ns, &stage, &vars, &poses, &snap, false, audio_out,
-                            );
+                            if let Some((snap, stage, vars, poses)) = &scene_for_audio {
+                                self.emit_hitsound(
+                                    compiled, i, at_ns, stage, vars, poses, snap, false, audio_out,
+                                );
+                            } else {
+                                self.emit_hitsound_const(i, at_ns, false, audio_out);
+                            }
                         }
                         self.spawn_hit_effect_at(
                             compiled, i, at_ns, output_px, false, 0,
@@ -1018,9 +1069,13 @@ impl JudgeEngine {
                             .suppress_sound_and_fx_until_ns
                             .is_none_or(|s| at_ns > s);
                     if emit_snd {
-                        self.emit_hitsound(
-                            compiled, i, at_ns, &stage, &vars, &poses, &snap, false, audio_out,
-                        );
+                        if let Some((snap, stage, vars, poses)) = &scene_for_audio {
+                            self.emit_hitsound(
+                                compiled, i, at_ns, stage, vars, poses, snap, false, audio_out,
+                            );
+                        } else {
+                            self.emit_hitsound_const(i, at_ns, false, audio_out);
+                        }
                     }
                     self.spawn_hit_effect_at(compiled, i, at_ns, output_px, false, 0);
                     batch_finals.push((i, PhigrosGrade::Perfect, 0.0));
@@ -2751,6 +2806,53 @@ impl JudgeEngine {
         Ok(())
     }
 
+    fn emit_hitsound_const(
+        &mut self,
+        playable_idx: usize,
+        music_t_ns: i64,
+        immediate: bool,
+        audio_out: &mut Vec<AudioTrigger>,
+    ) {
+        if self
+            .suppress_sound_and_fx_until_ns
+            .is_some_and(|s| music_t_ns <= s)
+        {
+            return;
+        }
+        let key = (self.generation, playable_idx, 0u8);
+        if !self.emitted_audio_keys.insert(key) {
+            return;
+        }
+        let entry = &self.playable_notes[playable_idx];
+        let default_slot = match entry.note_type {
+            NoteType::Tap | NoteType::Hold => 0u32,
+            NoteType::Drag => 1u32,
+            NoteType::Flick => 2u32,
+        };
+        let sound_slot = match &entry.info.feedback_sound {
+            Some(CompiledSource::Const(aid)) => self
+                .custom_hitsound_slots
+                .get(aid)
+                .copied()
+                .unwrap_or(default_slot),
+            _ => default_slot,
+        };
+        let gain = match &entry.info.feedback_gain {
+            Some(crate::pzc::CompiledNumber::Source(CompiledSource::Const(v))) => *v,
+            _ => 1.0,
+        }
+        .clamp(0.0, 2.0) as f32;
+        audio_out.push(AudioTrigger::PlayHitsound {
+            id: sound_slot,
+            gain,
+            at_music_time: if immediate {
+                None
+            } else {
+                Some(MusicTime::from_nanos(music_t_ns))
+            },
+        });
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_hitsound(
         &mut self,
@@ -2822,7 +2924,7 @@ impl JudgeEngine {
                     stage: Some(*stage),
                     viewport_aspect: vp_aspect,
                     rule_snap: snap,
-                    var_values: vars,
+                    var_values: crate::pzc::VarLookup::Map(vars),
                     node_poses: crate::pzc::compiler::PoseView::Ready(poses),
                     self_idx: Some(entry.node_idx),
                     parent_idx: compiled.nodes[entry.node_idx].parent_idx,
@@ -2855,6 +2957,32 @@ impl JudgeEngine {
         music_t_ns: i64,
         stage: &StageLayout,
         vars: &BTreeMap<String, ExprValue>,
+        poses: &[EvaluatedNodePose],
+        snap: &RuleEvalSnapshot,
+        is_good: bool,
+        tick_idx: u32,
+    ) {
+        self.spawn_hit_effect_with_vars(
+            compiled,
+            playable_idx,
+            music_t_ns,
+            stage,
+            crate::pzc::VarLookup::Map(vars),
+            poses,
+            snap,
+            is_good,
+            tick_idx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_hit_effect_with_vars(
+        &mut self,
+        compiled: &CompiledProject,
+        playable_idx: usize,
+        music_t_ns: i64,
+        stage: &StageLayout,
+        vars: crate::pzc::VarLookup<'_>,
         poses: &[EvaluatedNodePose],
         snap: &RuleEvalSnapshot,
         is_good: bool,
@@ -2932,21 +3060,43 @@ impl JudgeEngine {
         {
             return;
         }
+        let node_idx = self.playable_notes[playable_idx].node_idx;
         let snap = self.visual_snapshot(compiled, effect_t_ns);
-        let Ok((stage, vars, poses)) = compiled.eval_scene_at(effect_t_ns, output_px, &snap) else {
-            return;
-        };
-        self.spawn_hit_effect(
-            compiled,
-            playable_idx,
+        let mut scratch = std::mem::take(&mut self.hit_eval_scratch);
+        let eval_res = compiled.eval_single_node_pose_at(
+            node_idx,
             effect_t_ns,
-            &stage,
-            &vars,
-            &poses,
+            output_px,
             &snap,
-            is_good,
-            tick_idx,
+            &mut scratch,
         );
+        if eval_res.is_ok() {
+            let vars = if scratch.single_gen > 0
+                && !compiled.has_member_animators
+                && !compiled.any_var_needs_nodes
+                && !compiled.stage_aspect.uses_expr()
+            {
+                crate::pzc::VarLookup::DenseGen(
+                    &scratch.var_values,
+                    &scratch.var_gen,
+                    scratch.single_gen,
+                )
+            } else {
+                crate::pzc::VarLookup::Dense(&scratch.var_values)
+            };
+            self.spawn_hit_effect_with_vars(
+                compiled,
+                playable_idx,
+                effect_t_ns,
+                &scratch.stage,
+                vars,
+                &scratch.poses,
+                &snap,
+                is_good,
+                tick_idx,
+            );
+        }
+        self.hit_eval_scratch = scratch;
     }
 
     /// Emits periodic half-beat Hold hit-effect ticks (`at_beat + k / 2`) while a Hold is active
@@ -2958,9 +3108,36 @@ impl JudgeEngine {
         output_px: [f64; 2],
     ) {
         let horizon_ns = music_time_ns.saturating_sub(1_600_000_000);
-        for i in 0..self.playable_notes.len() {
-            if self.playable_notes[i].note_type != NoteType::Hold {
-                continue;
+        while self.hold_tick_cursor < self.hold_playable_indices.len() {
+            let hi = self.hold_playable_indices[self.hold_tick_cursor];
+            let entry = &self.playable_notes[hi];
+            let until_ns = entry.info.until_ns.unwrap_or(entry.info.at_ns);
+            if until_ns > music_time_ns {
+                break;
+            }
+            let st = self.notes[hi];
+            let done = match st.phase {
+                NotePhase::Completed(PhigrosGrade::Miss | PhigrosGrade::Bad) => true,
+                NotePhase::Completed(_) => {
+                    let next_beat =
+                        entry.info.at_beat_f64 + (st.hold_next_tick_k.max(1) as f64) * 0.5;
+                    let next_ns =
+                        (compiled.timeline.beat_f64_to_sec(next_beat) * 1e9).round() as i64;
+                    next_ns >= until_ns
+                }
+                _ => false,
+            };
+            if done {
+                self.hold_tick_cursor += 1;
+            } else {
+                break;
+            }
+        }
+        for idx_pos in self.hold_tick_cursor..self.hold_playable_indices.len() {
+            let i = self.hold_playable_indices[idx_pos];
+            let at_ns = self.playable_notes[i].info.at_ns;
+            if music_time_ns < at_ns {
+                break;
             }
             let st = self.notes[i];
             if !st.hold_sound_played {
@@ -2972,9 +3149,8 @@ impl JudgeEngine {
                 NotePhase::Completed(PhigrosGrade::Good) => true,
                 _ => continue,
             };
-            let at_ns = self.playable_notes[i].info.at_ns;
             let until_ns = self.playable_notes[i].info.until_ns.unwrap_or(at_ns);
-            if music_time_ns < at_ns || until_ns <= at_ns {
+            if until_ns <= at_ns {
                 continue;
             }
             let start_beat = self.playable_notes[i].info.at_beat_f64;
@@ -3096,7 +3272,22 @@ impl JudgeEngine {
         self.generation = snap.generation;
         self.aborted = None;
         self.emitted_audio_keys = snap.emitted_audio_keys.into_iter().collect();
+        self.autoplay_cursor = 0;
+        self.hold_tick_cursor = 0;
     }
+}
+
+#[inline]
+fn note_audio_needs_scene(info: &CompiledNoteInfo) -> bool {
+    let sound_dynamic = matches!(
+        &info.feedback_sound,
+        Some(CompiledSource::Track(_) | CompiledSource::Expr(_))
+    );
+    let gain_dynamic = match &info.feedback_gain {
+        None | Some(crate::pzc::CompiledNumber::Source(CompiledSource::Const(_))) => false,
+        Some(_) => true,
+    };
+    sound_dynamic || gain_dynamic
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -3212,7 +3403,7 @@ fn compute_hit_space(
         stage: Some(stage),
         viewport_aspect: stage.output_px[0] / stage.output_px[1],
         rule_snap,
-        var_values: vars,
+        var_values: crate::pzc::VarLookup::Map(vars),
         node_poses: crate::pzc::compiler::PoseView::Ready(poses),
         self_idx: Some(entry.node_idx),
         parent_idx: compiled.nodes[entry.node_idx].parent_idx,

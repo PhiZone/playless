@@ -33,7 +33,7 @@ pub const PZC_FORMAT_V1: &str = "pzc/1";
 pub const DEFAULT_MAX_FILE_COUNT: usize = 4096;
 pub const DEFAULT_MAX_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
-pub const DEFAULT_MAX_JSON_BYTES: u64 = 32 * 1024 * 1024;
+pub const DEFAULT_MAX_JSON_BYTES: u64 = 128 * 1024 * 1024;
 pub const DEFAULT_MAX_SHADER_BYTES: u64 = 256 * 1024;
 
 #[derive(Copy, Clone, Debug)]
